@@ -40,7 +40,7 @@ cd ~/dev/dotfiles && ./bootstrap.sh
 Reject or override an upstream change when it:
 
 - removes, replaces or reconfigures a tool, alias, keybinding or default I chose;
-- adds a tool or app I explicitly dropped (e.g. `herdr`, the `cc`/`co` aliases);
+- adds a tool or app I explicitly dropped (e.g. the `cc`/`co` aliases);
 - conflicts with IT/MDM-managed apps or work-machine constraints;
 - changes behaviour destructively (e.g. Homebrew cleanup removing apps).
 
@@ -55,5 +55,5 @@ Keep this list current; it is the checklist for every upstream merge.
 |---|---|---|---|
 | `homebrew.onActivation.cleanup` | `"zap"` | `"none"` | Work Mac has IT-managed apps outside this config; zap could remove them. |
 | User / identity | Kun's | `omry.zuta`, my name and work email | Personal identity. |
-| `cc` / `co` aliases, `herdr` | present | removed | Not part of my workflow. |
+| `cc` / `co` aliases | present | removed | Skip permission prompts; not wanted on a work machine. |
 | `home/AGENTS.md` | Kun's agent policy | my own | Personal agent policy. |
