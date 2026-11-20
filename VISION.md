@@ -56,4 +56,5 @@ Keep this list current; it is the checklist for every upstream merge.
 | `homebrew.onActivation.cleanup` | `"zap"` | `"none"` | Work Mac has IT-managed apps outside this config; zap could remove them. |
 | User / identity | Kun's | `omry.zuta`, my name and work email | Personal identity. |
 | `cc` / `co` aliases | present | removed | Skip permission prompts; not wanted on a work machine. |
+| `~/.claude/settings.json` | symlinked to repo | repo settings deep-merged into the existing file | IT writes telemetry (with a token) and hooks into it; a symlink would wipe them. |
 | `home/AGENTS.md` | Kun's agent policy | my own | Personal agent policy. |

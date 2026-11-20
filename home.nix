@@ -1,4 +1,4 @@
-{ config, pkgs, user, ... }:
+{ config, lib, pkgs, user, ... }:
 
 let
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
@@ -60,8 +60,20 @@ in
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/nvim";
   home.file.".config/herdr".source =
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/herdr";
-  home.file.".claude/settings.json".source =
-    config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.claude/settings.json";
+  # ~/.claude/settings.json is NOT symlinked: on a work Mac IT writes telemetry
+  # env vars (with a token) and security hooks into it. Instead, deep-merge the
+  # repo's settings on top of whatever is there, so IT keys survive and no
+  # secret ever enters this repo. See VISION.md.
+  home.activation.mergeClaudeSettings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    settings="$HOME/.claude/settings.json"
+    mine="${dotfiles}/home/.claude/settings.json"
+    run mkdir -p "$HOME/.claude"
+    if [ -L "$settings" ]; then run rm "$settings"; fi
+    if [ ! -f "$settings" ]; then run sh -c "echo '{}' > \"$settings\""; fi
+    tmp="$(mktemp)"
+    ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$settings" "$mine" > "$tmp"
+    run mv "$tmp" "$settings"
+  '';
 
   # Keep Pi's credential and runtime state local by linking only authored files and directories.
   home.file.".pi/agent/themes".source =
