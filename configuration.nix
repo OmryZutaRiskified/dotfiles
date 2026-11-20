@@ -31,7 +31,7 @@
   };
   homebrew = {
     enable = true;
-    onActivation.cleanup = "zap";  # remove anything not listed here
+    onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
     onActivation.autoUpdate = true;
     onActivation.extraFlags = [ "--force" ];
     brews = [
