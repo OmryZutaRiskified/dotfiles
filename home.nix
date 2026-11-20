@@ -16,11 +16,36 @@ in
     jq        # json on the command line
     lazygit
     neovim
+    # cloud / infra
+    gh
+    awscli2
+    kubectl
+    k9s
+    terraform
     # the font everything renders in
     nerd-fonts.hack
   ];
   fonts.fontconfig.enable = true;
   home.sessionVariables.EDITOR = "nvim";
+  home.sessionPath = [ "$HOME/.local/bin" ];  # native Claude Code
+
+  # Per-project language versions (replaces nvm / pyenv).
+  programs.mise = {
+    enable = true;
+    enableZshIntegration = true;
+    globalConfig.tools = {
+      node = "lts";
+      python = "3.13";
+    };
+  };
+
+  programs.git = {
+    enable = true;
+    settings.user = {
+      name = "Omry Zuta";
+      email = "omry.zuta@riskified.com";
+    };
+  };
 
   programs.zsh = {
     enable = true;
@@ -28,6 +53,8 @@ in
     syntaxHighlighting.enable = true;  # commands turn green when valid
     initContent = ''
       bindkey '^f' autosuggest-accept
+      # Secrets and machine-local tweaks live here, never in this repo.
+      [ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
     '';
     shellAliases = {
       ".." = "cd ..";
@@ -35,8 +62,6 @@ in
       push = "git push";
       pull = "git pull";
       m = "git switch main";
-      cc = "claude --dangerously-skip-permissions";
-      co = "codex --full-auto";
     };
   };
 

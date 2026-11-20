@@ -17,7 +17,6 @@
       AppleInterfaceStyle = "Dark";
       KeyRepeat = 2;          # fast key repeat
       InitialKeyRepeat = 15;  # short delay before repeat
-      _HIHideMenuBar = true;  # auto-hide the menu bar
       AppleShowAllExtensions = true;
     };
     dock.autohide = true;
@@ -37,9 +36,12 @@
     brews = [
       "herdr"
     ];
+    # Claude Code is installed natively (~/.local/bin), not via cask.
+    # IT-managed apps (Falcon, Okta Verify, Twingate, Slack, Chrome, Zoom, ...) are deliberately not listed.
     casks = [
       "wezterm"
-      "claude-code"
+      "stats"     # CPU / memory / disk in the menu bar
+      "orbstack"  # Docker runtime
     ];
   };
 }
