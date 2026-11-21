@@ -54,6 +54,7 @@
       "stats"     # CPU / memory / disk in the menu bar
       "macshot"   # screenshots: OCR, scroll capture, annotation (open source)
       "handy"     # offline speech-to-text (open source)
+      "maccy"     # clipboard history (open source)
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
   };
