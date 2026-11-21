@@ -12,6 +12,7 @@
     home = "/Users/${user}";
   };
   system.stateVersion = 6;
+  security.pam.services.sudo_local.touchIdAuth = true;  # Touch ID for sudo
   system.defaults = {
     NSGlobalDomain = {
       AppleInterfaceStyle = "Dark";
@@ -27,7 +28,17 @@
   nix-homebrew = {
     enable = true;
     inherit user;
+    autoMigrate = true;  # adopt the pre-existing /opt/homebrew install instead of erroring
   };
+  # Launch the (IT-installed) VPN/access clients at login. `open -a` is a no-op if already running.
+  launchd.user.agents = builtins.listToAttrs (map (app: {
+    name = "autostart-${app}";
+    value.serviceConfig = {
+      ProgramArguments = [ "/usr/bin/open" "-a" "/Applications/${app}.app" ];
+      RunAtLoad = true;
+      AbandonProcessGroup = true;
+    };
+  }) [ "Twingate" "Border0" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
@@ -41,7 +52,8 @@
     casks = [
       "wezterm"
       "stats"     # CPU / memory / disk in the menu bar
-      "orbstack"  # Docker runtime
+      "macshot"   # screenshots: OCR, scroll capture, annotation (open source)
+      # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
   };
 }
