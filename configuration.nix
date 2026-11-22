@@ -30,7 +30,7 @@
     inherit user;
     autoMigrate = true;  # adopt the pre-existing /opt/homebrew install instead of erroring
   };
-  # Launch the (IT-installed) VPN/access clients at login. `open -a` is a no-op if already running.
+  # Launch these apps at login (Twingate/Border0 are IT-installed). `open -a` is a no-op if already running.
   launchd.user.agents = builtins.listToAttrs (map (app: {
     name = "autostart-${app}";
     value.serviceConfig = {
@@ -38,7 +38,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" ]);
+  }) [ "Twingate" "Border0" "Stats" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
