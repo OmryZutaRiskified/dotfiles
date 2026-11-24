@@ -38,7 +38,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" "Stats" ]);
+  }) [ "Twingate" "Border0" "Stats" "Thaw" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
@@ -55,6 +55,7 @@
       "macshot"   # screenshots: OCR, scroll capture, annotation (open source)
       "handy"     # offline speech-to-text (open source)
       "maccy"     # clipboard history (open source)
+      "thaw"      # menu bar manager: hide icons, show ones behind the notch (Ice fork)
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
   };
