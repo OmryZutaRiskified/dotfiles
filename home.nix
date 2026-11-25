@@ -65,6 +65,19 @@ in
     };
   };
 
+  # Searchable shell history (Ctrl-R). Local only: no cloud sync on a work Mac.
+  programs.atuin = {
+    enable = true;
+    enableZshIntegration = true;
+    flags = [ "--disable-up-arrow" ];  # keep Up for normal history + autosuggestions
+    settings = {
+      auto_sync = false;
+      update_check = false;
+      secrets_filter = true;
+      filter_mode_shell_up_key_binding = "directory";
+    };
+  };
+
   programs.starship = {
     enable = true;
     settings = {
