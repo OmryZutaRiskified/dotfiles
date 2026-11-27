@@ -113,6 +113,19 @@ in
     run mv "$tmp" "$settings"
   '';
 
+  # Daily snapshot of apps list, configs, Claude memory and repos into ~/Backups/mac-backup.
+  # The script notifies once a week when healthy and after 3 failures in a row.
+  launchd.agents.mac-backup = {
+    enable = true;
+    config = {
+      ProgramArguments = [ "/bin/bash" "${dotfiles}/home/bin/mac-backup.sh" ];
+      StartCalendarInterval = [ { Hour = 11; Minute = 30; } ];  # launchd catches up after sleep
+      ProcessType = "Background";
+      StandardOutPath = "/tmp/mac-backup.out";
+      StandardErrorPath = "/tmp/mac-backup.err";
+    };
+  };
+
   # Keep Pi's credential and runtime state local by linking only authored files and directories.
   home.file.".pi/agent/themes".source =
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.pi/agent/themes";
