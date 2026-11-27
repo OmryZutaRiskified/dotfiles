@@ -45,6 +45,8 @@ in
       name = "Omry Zuta";
       email = "omry.zuta@riskified.com";
     };
+    # HTTPS GitHub remotes authenticate through the gh login (no SSH key needed).
+    settings.credential."https://github.com".helper = [ "" "!gh auth git-credential" ];
   };
 
   programs.zsh = {
