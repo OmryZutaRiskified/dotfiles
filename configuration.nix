@@ -60,7 +60,8 @@
       "stats"     # CPU / memory / disk in the menu bar
       "macshot"   # screenshots: OCR, scroll capture, annotation (open source)
       "handy"     # offline speech-to-text (open source)
-      "maccy"     # clipboard history (open source)
+      # Maccy (clipboard history) stays as the existing root-owned /Applications/Maccy.app:
+      # the cask cannot replace it, so listing it here fails every rebuild. Fresh Mac: re-add "maccy".
       "thaw"      # menu bar manager: hide icons, show ones behind the notch (Ice fork)
       "whatsapp"  # official native client (self-updates)
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
