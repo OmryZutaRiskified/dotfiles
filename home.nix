@@ -1,4 +1,4 @@
-{ config, lib, pkgs, user, ... }:
+{ config, lib, pkgs, user, inputs, ... }:
 
 let
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
@@ -22,6 +22,10 @@ in
     kubectl
     k9s
     terraform
+    # firstmate (~/dev/firstmate) crew toolchain
+    tmux
+    inputs.treehouse.packages.${pkgs.stdenv.hostPlatform.system}.treehouse
+    inputs.no-mistakes.packages.${pkgs.stdenv.hostPlatform.system}.no-mistakes
     # the font everything renders in
     nerd-fonts.hack
   ];
