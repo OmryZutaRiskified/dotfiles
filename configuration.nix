@@ -21,6 +21,12 @@
       AppleShowAllExtensions = true;
     };
     dock.autohide = true;
+    # Only the apps I actually launch from the Dock; all the Apple defaults are unpinned.
+    dock.persistent-apps = [
+      "/Applications/Google Chrome.app"
+      "/Applications/Slack.app"
+      "/Applications/zoom.us.app"
+    ];
     finder.FXPreferredViewStyle = "Nlsv";  # list view by default
     finder.CreateDesktop = false;          # clean desktop
     trackpad.Clicking = true;              # tap to click
