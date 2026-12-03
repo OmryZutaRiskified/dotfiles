@@ -1,4 +1,4 @@
-{ config, pkgs, user, ... }:
+{ config, lib, pkgs, user, inputs, ... }:
 
 let
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
@@ -16,11 +16,42 @@ in
     jq        # json on the command line
     lazygit
     neovim
+    # cloud / infra
+    gh
+    awscli2
+    kubectl
+    k9s
+    terraform
+    # firstmate (~/dev/firstmate) crew toolchain
+    tmux
+    inputs.treehouse.packages.${pkgs.stdenv.hostPlatform.system}.treehouse
+    inputs.no-mistakes.packages.${pkgs.stdenv.hostPlatform.system}.no-mistakes
     # the font everything renders in
     nerd-fonts.hack
   ];
   fonts.fontconfig.enable = true;
   home.sessionVariables.EDITOR = "nvim";
+  home.sessionPath = [ "$HOME/.local/bin" ];  # native Claude Code
+
+  # Per-project language versions (replaces nvm / pyenv).
+  programs.mise = {
+    enable = true;
+    enableZshIntegration = true;
+    globalConfig.tools = {
+      node = "lts";
+      python = "3.13";
+    };
+  };
+
+  programs.git = {
+    enable = true;
+    settings.user = {
+      name = "Omry Zuta";
+      email = "omry.zuta@riskified.com";
+    };
+    # HTTPS GitHub remotes authenticate through the gh login (no SSH key needed).
+    settings.credential."https://github.com".helper = [ "" "!gh auth git-credential" ];
+  };
 
   programs.zsh = {
     enable = true;
@@ -28,6 +59,8 @@ in
     syntaxHighlighting.enable = true;  # commands turn green when valid
     initContent = ''
       bindkey '^f' autosuggest-accept
+      # Secrets and machine-local tweaks live here, never in this repo.
+      [ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
     '';
     shellAliases = {
       ".." = "cd ..";
@@ -35,8 +68,19 @@ in
       push = "git push";
       pull = "git pull";
       m = "git switch main";
-      cc = "claude --dangerously-skip-permissions";
-      co = "codex --full-auto";
+    };
+  };
+
+  # Searchable shell history (Ctrl-R). Local only: no cloud sync on a work Mac.
+  programs.atuin = {
+    enable = true;
+    enableZshIntegration = true;
+    flags = [ "--disable-up-arrow" ];  # keep Up for normal history + autosuggestions
+    settings = {
+      auto_sync = false;
+      update_check = false;
+      secrets_filter = true;
+      filter_mode_shell_up_key_binding = "directory";
     };
   };
 
@@ -60,8 +104,33 @@ in
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/nvim";
   home.file.".config/herdr".source =
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/herdr";
-  home.file.".claude/settings.json".source =
-    config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.claude/settings.json";
+  # ~/.claude/settings.json is NOT symlinked: on a work Mac IT writes telemetry
+  # env vars (with a token) and security hooks into it. Instead, deep-merge the
+  # repo's settings on top of whatever is there, so IT keys survive and no
+  # secret ever enters this repo. See VISION.md.
+  home.activation.mergeClaudeSettings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    settings="$HOME/.claude/settings.json"
+    mine="${dotfiles}/home/.claude/settings.json"
+    run mkdir -p "$HOME/.claude"
+    if [ -L "$settings" ]; then run rm "$settings"; fi
+    if [ ! -f "$settings" ]; then run sh -c "echo '{}' > \"$settings\""; fi
+    tmp="$(mktemp)"
+    ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$settings" "$mine" > "$tmp"
+    run mv "$tmp" "$settings"
+  '';
+
+  # Daily snapshot of apps list, configs, Claude memory and repos into ~/Backups/mac-backup.
+  # The script notifies once a week when healthy and after 3 failures in a row.
+  launchd.agents.mac-backup = {
+    enable = true;
+    config = {
+      ProgramArguments = [ "/bin/bash" "${dotfiles}/home/bin/mac-backup.sh" ];
+      StartCalendarInterval = [ { Hour = 11; Minute = 30; } ];  # launchd catches up after sleep
+      ProcessType = "Background";
+      StandardOutPath = "/tmp/mac-backup.out";
+      StandardErrorPath = "/tmp/mac-backup.err";
+    };
+  };
 
   # Keep Pi's credential and runtime state local by linking only authored files and directories.
   home.file.".pi/agent/themes".source =

@@ -12,13 +12,18 @@
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
     nix-homebrew.url = "github:zhaofengli/nix-homebrew";
+
+    # firstmate toolchain (not in nixpkgs; upstream ships flakes).
+    # They keep their own nixpkgs-unstable pin: their Go builds track it.
+    treehouse.url = "github:kunchenguid/treehouse";
+    no-mistakes.url = "github:kunchenguid/no-mistakes";
   };
 
-  outputs = inputs@{ self, nix-darwin, nix-homebrew, home-manager, nixpkgs }:
+  outputs = inputs@{ self, nix-darwin, nix-homebrew, home-manager, nixpkgs, ... }:
     let
       # The one username line to change if this isn't your machine.
       # bootstrap.sh offers to rewrite this for you if your macOS username differs.
-      user = "kunchen";
+      user = "omry.zuta";
     in
     {
       darwinConfigurations."mac" = nix-darwin.lib.darwinSystem {
@@ -30,7 +35,9 @@
           {
             home-manager.useGlobalPkgs = true;
             home-manager.useUserPackages = true;
-            home-manager.extraSpecialArgs = { inherit user; };
+            # Move pre-existing files (e.g. ~/.zshrc) aside instead of failing the switch.
+            home-manager.backupFileExtension = "before-nix";
+            home-manager.extraSpecialArgs = { inherit user inputs; };
             home-manager.users.${user} = import ./home.nix;
           }
         ];
