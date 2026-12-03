@@ -1,5 +1,6 @@
 #!/bin/bash
-# Daily snapshot of the hard-to-rebuild parts of this Mac into ~/Backups/mac-backup.
+# Daily snapshot of the hard-to-rebuild parts of this Mac into ~/Backups/mac-backup,
+# then a dated zip of it (minus transcripts and repo bundles) to Google Drive.
 # Run by the launchd agent declared in home.nix. Layout and restore steps: the
 # folder's README.md. Never copies secrets (SSH private key, gh hosts.yml,
 # ~/.zshrc.local values, tokens in ~/.claude/settings.json).
@@ -68,7 +69,8 @@ run_backup() {
     for g in "$HOME"/dev/*/.git "$HOME"/dev/*/*/.git; do
       d=$(dirname "$g"); name=$(basename "$d")
       echo; echo "## $d"
-      git -C "$d" remote -v | sed 's/^/    /'
+      # strip any user:token@ from remote URLs: repos.md is uploaded to Drive
+      git -C "$d" remote -v | sed -E -e 's#(://)[^/@]*@#\1#' -e 's/^/    /'
       echo "    branch: $(git -C "$d" status -sb | head -1)"
       echo "    uncommitted files: $(git -C "$d" status --short | wc -l | tr -d ' ')"
       git -C "$d" bundle create "$B/repos/$name.bundle.tmp" --all >/dev/null 2>&1 \
@@ -81,6 +83,36 @@ run_backup() {
   if grep -rIl "BEGIN OPENSSH PRIVATE KEY" "$B" --exclude-dir=sessions-private >/dev/null 2>&1; then
     echo "private key found in snapshot" >&2; return 1
   fi
+
+  upload_to_drive
+}
+
+# Off-machine copy: one dated zip a day into the "Mac backup" folder of My Drive,
+# through the Google Drive for desktop app (rclone is blocked by the Workspace
+# admin). Session transcripts and repo bundles stay local: transcripts can hold
+# work data, and bundles are large and already recoverable from remotes.
+DRIVE_KEEP_DAYS=30
+upload_to_drive() {
+  local dest tmp zip
+  dest=$(ls -d "$HOME"/Library/CloudStorage/GoogleDrive-*/"My Drive"/"${MAC_BACKUP_DRIVE_FOLDER:-Mac backup}" 2>/dev/null | head -1)
+  [ -n "$dest" ] || {
+    echo "drive upload: Google Drive for desktop is not signed in, or My Drive has no '${MAC_BACKUP_DRIVE_FOLDER:-Mac backup}' folder" >&2
+    return 1
+  }
+  tmp=$(mktemp -d) || return 1
+  # run_backup runs in a subshell under set -e: clean the zip up on any exit, including a failed upload
+  # Expand $tmp now: the EXIT trap fires after this function's locals are gone (set -u).
+  trap "rm -rf '$tmp'" EXIT
+  zip="$tmp/mac-backup-$today.zip"
+  ( cd "$B" && /usr/bin/zip -qr "$zip" . \
+      -x 'claude/sessions-private/*' -x 'repos/*.bundle' -x 'repos/*.bundle.tmp' -x '.state' -x '*.DS_Store' \
+      -x '*.sock' -x '*.sock.*' )  # zip follows symlinked config dirs; live sockets (herdr) cannot be zipped
+  cp "$zip" "$dest/mac-backup-$today.zip.part" && mv "$dest/mac-backup-$today.zip.part" "$dest/mac-backup-$today.zip"
+  # Prune old daily zips this job wrote; never touches anything else in the folder.
+  # Best effort: launchd's bash may not be allowed to list the Drive folder (macOS privacy),
+  # and a failed prune must not fail the backup that was just uploaded.
+  find "$dest" -maxdepth 1 -name 'mac-backup-*.zip' -mtime +"$DRIVE_KEEP_DAYS" -delete 2>/dev/null \
+    || echo "drive prune skipped: cannot list $dest" >&2
 }
 
 fails=$(state_get fails); fails=${fails:-0}
