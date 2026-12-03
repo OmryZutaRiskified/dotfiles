@@ -30,6 +30,18 @@
     finder.FXPreferredViewStyle = "Nlsv";  # list view by default
     finder.CreateDesktop = false;          # clean desktop
     trackpad.Clicking = true;              # tap to click
+    # MeetingBar: Control-Option-Command-J joins the Zoom meeting in progress, else the next one today.
+    # Google sign-in and the calendar pick stay manual (one time, inside MeetingBar).
+    CustomUserPreferences."leits.MeetingBar" = {
+      # carbonKeyCode 38 = J; carbonModifiers 6400 = Control 4096 + Option 2048 + Command 256.
+      KeyboardShortcuts_joinEventShortcut = ''{"carbonKeyCode":38,"carbonModifiers":6400}'';
+      eventStoreProvider = "Google Calendar API";
+      nonAllDayEvents = "hide_without_meeting_link";  # a focus block with no link never wins
+      ongoingEventVisibility = "showTenMinBeforeNext";
+      showEventsForPeriod = "today";
+      personalEventsAppereance = "show_active";       # the app's own spelling; keeps a Zoom event with no guests
+      joinEventNotification = false;                  # no start-of-meeting pop-ups
+    };
   };
   nix-homebrew = {
     enable = true;
@@ -44,7 +56,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" "Stats" "Thaw" ]);
+  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
@@ -63,6 +75,7 @@
       # Maccy (clipboard history) stays as the existing root-owned /Applications/Maccy.app:
       # the cask cannot replace it, so listing it here fails every rebuild. Fresh Mac: re-add "maccy".
       "thaw"      # menu bar manager: hide icons, show ones behind the notch (Ice fork)
+      "meetingbar"  # menu bar calendar; its global key joins the current or next Zoom meeting
       "whatsapp"  # official native client (self-updates)
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
