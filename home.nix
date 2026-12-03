@@ -119,7 +119,8 @@ in
     run mv "$tmp" "$settings"
   '';
 
-  # Daily snapshot of apps list, configs, Claude memory and repos into ~/Backups/mac-backup.
+  # Daily snapshot of apps list, configs, Claude memory and repos into ~/Backups/mac-backup,
+  # then a dated zip of it to Google Drive (via the Google Drive for desktop app).
   # The script notifies once a week when healthy and after 3 failures in a row.
   launchd.agents.mac-backup = {
     enable = true;
