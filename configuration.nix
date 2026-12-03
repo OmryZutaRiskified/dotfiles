@@ -31,16 +31,21 @@
     finder.CreateDesktop = false;          # clean desktop
     trackpad.Clicking = true;              # tap to click
     # MeetingBar: Control-Option-Command-J joins the Zoom meeting in progress, else the next one today.
-    # Google sign-in and the calendar pick stay manual (one time, inside MeetingBar).
+    # Meetings come from the macOS Calendar app, which holds the work account (System Settings >
+    # Internet Accounts): a work Google account can block MeetingBar's own Google sign-in.
+    # Ticking calendars stays manual (MeetingBar > Preferences > Calendars): the picks are this Mac's
+    # calendar IDs, and MeetingBar never ticks a newly added calendar by itself.
     CustomUserPreferences."leits.MeetingBar" = {
       # carbonKeyCode 38 = J; carbonModifiers 6400 = Control 4096 + Option 2048 + Command 256.
       KeyboardShortcuts_joinEventShortcut = ''{"carbonKeyCode":38,"carbonModifiers":6400}'';
-      eventStoreProvider = "Google Calendar API";
-      nonAllDayEvents = "hide_without_meeting_link";  # a focus block with no link never wins
-      ongoingEventVisibility = "showTenMinBeforeNext";
-      showEventsForPeriod = "today";
-      personalEventsAppereance = "show_active";       # the app's own spelling; keeps a Zoom event with no guests
-      joinEventNotification = false;                  # no start-of-meeting pop-ups
+      # MeetingBar keeps these choices as JSON strings, so the quotes are part of each value:
+      # a bare string fails to decode and MeetingBar silently uses its own default instead.
+      eventStoreProvider = ''"MacOS Calendar App"'';
+      nonAllDayEvents = ''"show_inactive_without_meeting_link"'';  # listed greyed out and skipped by the join key: a focus block with no link never wins
+      ongoingEventVisibility = ''"showTenMinBeforeNext"'';
+      showEventsForPeriod = ''"today"'';
+      personalEventsAppereance = ''"show_active"'';  # the app's own spelling; keeps a Zoom event with no guests
+      joinEventNotification = false;                # no start-of-meeting pop-ups
     };
   };
   nix-homebrew = {
