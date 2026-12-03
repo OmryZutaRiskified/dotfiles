@@ -107,7 +107,9 @@ upload_to_drive() {
   ( cd "$B" && /usr/bin/zip -qr "$zip" . \
       -x 'claude/sessions-private/*' -x 'repos/*.bundle' -x 'repos/*.bundle.tmp' -x '.state' -x '*.DS_Store' \
       -x '*.sock' -x '*.sock.*' )  # zip follows symlinked config dirs; live sockets (herdr) cannot be zipped
-  cp "$zip" "$dest/mac-backup-$today.zip.part" && mv "$dest/mac-backup-$today.zip.part" "$dest/mac-backup-$today.zip"
+  # Not `cp && mv`: set -e ignores a failure left of &&, so a failed copy would log OK.
+  cp "$zip" "$dest/mac-backup-$today.zip.part" || return 1
+  mv "$dest/mac-backup-$today.zip.part" "$dest/mac-backup-$today.zip" || return 1
   # Prune old daily zips this job wrote; never touches anything else in the folder.
   # Best effort: launchd's bash may not be allowed to list the Drive folder (macOS privacy),
   # and a failed prune must not fail the backup that was just uploaded.
