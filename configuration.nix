@@ -82,6 +82,8 @@
       "thaw"      # menu bar manager: hide icons, show ones behind the notch (Ice fork)
       "meetingbar"  # menu bar calendar; its global key joins the current or next Zoom meeting
       "whatsapp"  # official native client (self-updates)
+      "cursor-cli"  # Cursor agent CLI (`cursor-agent`)
+      "google-drive"  # Drive for desktop: the daily mac-backup zip lands in My Drive/Mac backup
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
   };
