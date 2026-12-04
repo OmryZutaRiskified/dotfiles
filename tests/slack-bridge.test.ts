@@ -4,7 +4,8 @@
 // Stand-ins: a recording `infinitary-axi` script (the real command refuses
 // programs Infinitary started) and a recording Slack Web API and socket.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -197,4 +198,17 @@ test("a dropped connection reconnects, events are acknowledged, and a refresh op
     (globalThis as any).WebSocket = realWs;
     globalThis.fetch = realFetch;
   }
+});
+
+test("started through a symlink in a folder with a space, the program runs instead of exiting silently", () => {
+  const d = dir();
+  const spaced = join(d, "with space");
+  mkdirSync(spaced);
+  symlinkSync(join(import.meta.dirname, "../home/slack-bridge"), join(spaced, "link"));
+  const r = spawnSync(process.execPath, [join(spaced, "link/bridge.ts")], {
+    env: { ...process.env, SLACK_BRIDGE_HOME: join(d, "none") },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 78);
+  assert.match(r.stderr, /Missing .*config\.json/);
 });
