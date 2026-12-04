@@ -37,7 +37,7 @@ test("only the captain's plain direct message counts", () => {
   assert.equal(acceptsEvent({ ...dm, bot_id: "B1" }, "T1", who), false);
 });
 
-test("a direct message gets an eyes reaction, reaches the first mate and its reply is posted", async () => {
+test("a direct message is acknowledged with a reply, reaches the first mate and its reply is posted", async () => {
   const sent: string[][] = [];
   const { bridge, calls, stateFile } = rig(async (a) => {
     sent.push(a);
@@ -45,10 +45,10 @@ test("a direct message gets an eyes reaction, reaches the first mate and its rep
   });
   await bridge.handleEvent(dm, "T1");
   assert.deepEqual(sent, [["say", "hello", "--wait", "--for", "50"]]);
-  assert.equal(calls[0].method, "reactions.add");
-  assert.equal(calls[0].body.name, "eyes");
-  assert.equal(calls[1].method, "chat.postMessage");
-  assert.equal(calls[1].body.text, "On it.");
+  assert.deepEqual(calls.map((c) => [c.method, c.body.text]), [
+    ["chat.postMessage", "Got your message."],
+    ["chat.postMessage", "On it."],
+  ]);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
 });
 
@@ -67,7 +67,8 @@ test("a message is acknowledged at once even while an earlier one waits on the f
   await new Promise((r) => setTimeout(r, 20));
   const second = bridge.handleEvent({ ...dm, text: "next", ts: "2.2" }, "T1");
   await new Promise((r) => setTimeout(r, 20));
-  assert.deepEqual(calls.filter((c) => c.method === "reactions.add").map((c) => c.body.timestamp), ["1.1", "2.2"]);
+  assert.equal(calls.filter((c) => c.body.text === "Got your message.").length, 2);
+  assert.ok(calls.every((c) => c.method !== "reactions.add"));
   release({ reply: "late" });
   await first;
   await second;

@@ -11,7 +11,7 @@ connects out to Slack (Socket Mode), so it needs no open port.
 1. In your Slack app: turn on Socket Mode and create an app-level token
    (`connections:write`); enable the Messages tab; subscribe the bot to the
    `message.im` event; give the bot `chat:write`, `im:history`, `im:read`,
-   `im:write` and `reactions:write`; install it to the workspace.
+   `im:write`; install it to the workspace.
 2. In Infinitary: Settings, Integrations, switch the command on.
 3. Put both tokens in the login Keychain (the prompt hides what you type):
 

@@ -220,9 +220,13 @@ export class Bridge {
 
   private async acknowledge(event: SlackEvent) {
     try {
-      await this.o.web("reactions.add", { channel: event.channel, timestamp: event.ts, name: "eyes" });
+      await this.o.web("chat.postMessage", {
+        channel: event.channel,
+        text: "Got your message.",
+        ...(event.thread_ts ? { thread_ts: event.thread_ts } : {}),
+      });
     } catch (e) {
-      this.o.log(`reaction failed: ${redact(String((e as Error).message))}`);
+      this.o.log(`acknowledgement failed: ${redact(String((e as Error).message))}`);
     }
   }
 
