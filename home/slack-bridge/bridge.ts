@@ -48,10 +48,24 @@ export function blocksOf(words: string): string[] {
   return out;
 }
 
-/** A card as Slack shows it: bold title, then its words. */
-export function cardText(card: { title: string; body?: string }): string {
-  const title = card.title.replace(/\*/g, "").trim();
-  return `*${title}*${card.body?.trim() ? `\n${card.body.trim()}` : ""}`;
+export type Choice = { id: string; label: string };
+
+const LINE_CHARS = 160;
+
+/** One sentence per card: the task key, then what it needs, then a decision's choices as numbered short labels. */
+export function cardText(card: { title: string; from?: string }, choices: Choice[] = []): string {
+  const from = (card.from ?? "").replace(/\*/g, "").trim() || "Card";
+  let need = card.title.replace(/\s+/g, " ").trim();
+  if (need.length > LINE_CHARS) need = `${need.slice(0, LINE_CHARS - 1).trimEnd()}...`;
+  const lines = choices.map((c, i) => `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}`);
+  return [`*${from}*: ${need}`, ...lines].join("\n");
+}
+
+/** Maps a captain's reply to a choice by its number, label or button id; undefined when it names none. */
+export function choiceOf(reply: string, choices: Choice[]): Choice | undefined {
+  const word = reply.trim().replace(/[.!]+$/, "").toLowerCase();
+  if (/^\d+$/.test(word)) return choices[Number(word) - 1];
+  return choices.find((c) => c.label.trim().toLowerCase() === word || c.id.toLowerCase() === word);
 }
 
 type SlackEvent = {
@@ -98,7 +112,7 @@ export function findKey(value: unknown, key: string): unknown {
 
 // ---- state ----
 
-export type CardEntry = { ts: string; hash: string; threadLines: number; closed?: boolean };
+export type CardEntry = { ts: string; hash: string; threadLines: number; closed?: boolean; choices?: Choice[] };
 export type State = {
   cards: Record<string, CardEntry>;
   cursor?: string;
@@ -246,7 +260,16 @@ export class Bridge {
           text: "That card is closed. Send your words as a new message instead.",
         });
       } else {
-        await this.o.axi(["card", "reply", cardId, text]);
+        const entry = this.state.cards[cardId] as CardEntry;
+        const choice = choiceOf(text, entry.choices ?? []);
+        if (choice) {
+          await this.o.axi(["card", "act", cardId, choice.id]);
+          await this.post(channel, `Chose: ${choice.label}`, event.thread_ts);
+        } else {
+          await this.o.axi(["card", "reply", cardId, text]);
+          if (entry.choices?.length)
+            await this.post(channel, "Sent as a reply. To decide, answer with a number or a label from the list.", event.thread_ts);
+        }
       }
     } else {
       await this.say(text, channel);
@@ -286,19 +309,19 @@ export class Bridge {
 
   private async syncNow() {
     const channel = this.state.channel ?? (await this.openChannel());
-    const listed = (await this.o.axi(["card", "list"])) as { cards?: { id: string }[] };
-    const open = new Set((listed.cards ?? []).map((c) => c.id));
-    for (const id of open) {
-      const card = (await this.o.axi(["card", "show", id, "--full"])) as {
-        title: string;
-        body?: string;
-      };
-      const text = cardText(card);
+    const listed = (await this.o.axi(["card", "list"])) as { cards?: { id: string; title: string; from?: string }[] };
+    const rows = listed.cards ?? [];
+    const open = new Set(rows.map((c) => c.id));
+    for (const row of rows) {
+      const id = row.id;
+      const shown = (await this.o.axi(["card", "show", id])) as { actions?: Choice[] };
+      const choices = (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label }));
+      const text = cardText(row, choices);
       const hash = text;
       const known = this.state.cards[id];
       if (!known) {
         const sent = await this.post(channel, text);
-        this.state.cards[id] = { ts: sent.ts, hash, threadLines: 0 };
+        this.state.cards[id] = { ts: sent.ts, hash, threadLines: 0, choices };
         this.save();
       } else if (known.hash !== hash) {
         await this.o.web("chat.update", {
@@ -308,6 +331,7 @@ export class Bridge {
           blocks: blocksOf(text).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
         });
         known.hash = hash;
+        known.choices = choices;
         this.save();
       }
       await this.threadLines(id, channel);

@@ -2,8 +2,7 @@
 
 Lets you talk to your Infinitary first mate from Slack direct messages, words
 only: no pictures, no buttons. Your message goes to the first mate; its reply,
-and each card it shows, comes back as a message. Reply in a card's Slack thread
-to answer that card in words. It runs on the Mac where Infinitary runs and
+and each card it shows, comes back as one line: the task key, then what it needs, with a decision's choices numbered below. Reply in the card's Slack thread with a number or a label to decide; any other words go to the card as a reply. It runs on the Mac where Infinitary runs and
 connects out to Slack (Socket Mode), so it needs no open port.
 
 ## One-time setup
