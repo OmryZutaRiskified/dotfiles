@@ -133,6 +133,28 @@ in
     };
   };
 
+  # Slack bridge: lets the captain talk to their Infinitary first mate from Slack
+  # direct messages, words only. Needs Node 24+ (mise) and the setup in
+  # home/slack-bridge/README.md; without its config file it exits and launchd
+  # launchd restarts it every 30 seconds at most.
+  launchd.agents.slack-bridge = {
+    enable = true;
+    config = {
+      ProgramArguments = [
+        "${config.home.homeDirectory}/.local/share/mise/shims/node"
+        "${dotfiles}/home/slack-bridge/bridge.ts"
+      ];
+      EnvironmentVariables.PATH =
+        "/Applications/Infinitary.app/Contents/Resources/axi-bin:/usr/bin:/bin:/usr/sbin:/sbin";
+      RunAtLoad = true;
+      KeepAlive = true;
+      ThrottleInterval = 30;
+      ProcessType = "Background";
+      StandardOutPath = "${config.home.homeDirectory}/Library/Logs/slack-bridge.log";
+      StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/slack-bridge.log";
+    };
+  };
+
   # Keep Pi's credential and runtime state local by linking only authored files and directories.
   home.file.".pi/agent/themes".source =
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.pi/agent/themes";
