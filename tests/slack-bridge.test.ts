@@ -60,6 +60,19 @@ test("a message from someone else reaches nothing", { timeout: 5000 }, async () 
   assert.deepEqual(calls, []);
 });
 
+test("a message is acknowledged at once even while an earlier one waits on the first mate", { timeout: 5000 }, async () => {
+  let release: (v: unknown) => void = () => {};
+  const { bridge, calls } = rig((a) => (a[1] === "slow" ? new Promise((r) => (release = r)) : Promise.resolve({ reply: "ok" })));
+  const first = bridge.handleEvent({ ...dm, text: "slow", ts: "1.1" }, "T1");
+  await new Promise((r) => setTimeout(r, 20));
+  const second = bridge.handleEvent({ ...dm, text: "next", ts: "2.2" }, "T1");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls.filter((c) => c.method === "reactions.add").map((c) => c.body.timestamp), ["1.1", "2.2"]);
+  release({ reply: "late" });
+  await first;
+  await second;
+});
+
 test("a retried Slack delivery of one message is sent once", async () => {
   const sent: string[][] = [];
   const { bridge } = rig(async (a) => (sent.push(a), { reply: "ok" }));

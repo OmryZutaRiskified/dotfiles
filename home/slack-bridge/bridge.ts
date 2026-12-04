@@ -210,18 +210,26 @@ export class Bridge {
     if (this.seen.has(id)) return Promise.resolve();
     this.seen.add(id);
     if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value as string);
-    return this.queue(() => this.inbound(event));
+    // Acknowledged at once, not from the queue: an earlier message may still be waiting on the first mate.
+    const acked = this.acknowledge(event);
+    return this.queue(async () => {
+      await acked;
+      await this.inbound(event);
+    });
+  }
+
+  private async acknowledge(event: SlackEvent) {
+    try {
+      await this.o.web("reactions.add", { channel: event.channel, timestamp: event.ts, name: "eyes" });
+    } catch (e) {
+      this.o.log(`reaction failed: ${redact(String((e as Error).message))}`);
+    }
   }
 
   private async inbound(event: SlackEvent) {
     const text = event.text as string;
     const channel = event.channel as string;
     this.state.channel = channel;
-    try {
-      await this.o.web("reactions.add", { channel, timestamp: event.ts, name: "eyes" });
-    } catch (e) {
-      this.o.log(`reaction failed: ${redact(String((e as Error).message))}`);
-    }
     const cardId = event.thread_ts
       ? Object.entries(this.state.cards).find(([, c]) => c.ts === event.thread_ts)?.[0]
       : undefined;
