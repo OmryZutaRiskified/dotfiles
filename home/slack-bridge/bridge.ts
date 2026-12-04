@@ -4,9 +4,10 @@
 // through the `infinitary-axi` command. Run by the launchd agent in home.nix.
 // Node 24+, no packages; runs the .ts directly through Node's type stripping.
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -484,7 +485,8 @@ export async function main() {
   await Promise.all([sockets, bridge.watchCards(stopped)]);
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+// launchd starts this through the ~/.dotfiles symlink; import.meta.url is the resolved path, so compare resolved paths.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((e) => {
     console.error(redact(String(e?.stack ?? e)));
     process.exit(1);
