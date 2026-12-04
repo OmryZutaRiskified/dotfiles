@@ -94,19 +94,24 @@ test("a reply that takes longer than the wait is found by polling the last turn"
   assert.equal(polls, 3);
 });
 
-test("a card is posted once, edited when revised, and marked closed when it ends", async () => {
-  let cards = [{ id: "c1" }];
-  let title = "Merge?";
+// Card shapes follow `infinitary-axi card list` and `card show` rows.
+const decision = {
+  list: { id: "c1", kind: "decision", title: "Merge the Slack bridge fix? It is ready.", from: "DOTF-13" },
+  show: { id: "c1", actions: [{ id: "merge", label: "Merge", recommended: true }, { id: "wait", label: "Not yet", recommended: false }] },
+};
+
+test("a card is one sentence per task, posted once, edited when revised, and marked closed when it ends", async () => {
+  let cards = [decision.list];
   const { bridge, calls } = rig(async (a) => {
     if (a[1] === "list") return { cards };
-    if (a[1] === "show") return { title, body: "Words of the card." };
+    if (a[1] === "show") return decision.show;
     return { replies: [] };
   });
   await bridge.syncCards();
   await bridge.syncCards();
   assert.deepEqual(calls.map((c) => c.method), ["conversations.open", "chat.postMessage"]);
-  assert.match(calls[1].body.text, /^\*Merge\?\*\nWords of the card\./);
-  title = "Merge now?";
+  assert.equal(calls[1].body.text, "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet");
+  cards = [{ ...decision.list, title: "Merge now?" }];
   await bridge.syncCards();
   assert.equal(calls.at(-1)?.method, "chat.update");
   cards = [];
@@ -115,20 +120,51 @@ test("a card is posted once, edited when revised, and marked closed when it ends
   assert.match(calls.at(-1)?.body.text, /closed/);
 });
 
-test("a reply in a card's Slack thread goes to the card, and the author's thread lines come back", async () => {
+test("replying with a number or a label in a decision's thread presses that choice", async () => {
   const sent: string[][] = [];
   const { bridge, calls } = rig(async (a) => {
     sent.push(a);
-    if (a[1] === "list") return { cards: [{ id: "c1" }] };
-    if (a[1] === "show") return { title: "Q", body: "b" };
+    if (a[1] === "list") return { cards: [decision.list] };
+    if (a[1] === "show") return decision.show;
+    return { replies: [] };
+  });
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "2" }, "T1");
+  assert.deepEqual(sent.at(-1), ["card", "act", "c1", "wait"]);
+  assert.equal(calls.at(-1)?.body.text, "Chose: Not yet");
+  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "Merge" }, "T1");
+  assert.deepEqual(sent.at(-1), ["card", "act", "c1", "merge"]);
+});
+
+test("words that name no choice are sent to the card as a reply, with a hint to decide by number", async () => {
+  const sent: string[][] = [];
+  const { bridge, calls } = rig(async (a) => {
+    sent.push(a);
+    if (a[1] === "list") return { cards: [decision.list] };
+    if (a[1] === "show") return decision.show;
+    return { replies: [] };
+  });
+  await bridge.syncCards();
+  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: bridge.state.cards.c1.ts, text: "why so late?" }, "T1");
+  assert.deepEqual(sent.at(-1), ["card", "reply", "c1", "why so late?"]);
+  assert.match(calls.at(-1)?.body.text, /number or a label/);
+});
+
+test("a note has no choices, and the author's thread lines come back in its thread", async () => {
+  const sent: string[][] = [];
+  const { bridge, calls } = rig(async (a) => {
+    sent.push(a);
+    if (a[1] === "list") return { cards: [{ id: "n1", kind: "note", title: "Hello world was sent.", from: "DOTF-13" }] };
+    if (a[1] === "show") return { id: "n1", actions: [] };
     return { replies: [{ who: "captain", text: "mine" }, { who: "crew", text: "from the card author" }] };
   });
   await bridge.syncCards();
-  const cardTs = bridge.state.cards.c1.ts;
-  const threadPosts = calls.filter((c) => c.body.thread_ts === cardTs);
-  assert.deepEqual(threadPosts.map((c) => c.body.text), ["from the card author"]);
-  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: cardTs, text: "yes please" }, "T1");
-  assert.deepEqual(sent.at(-1), ["card", "reply", "c1", "yes please"]);
+  const ts = bridge.state.cards.n1.ts;
+  assert.equal(calls[1].body.text, "*DOTF-13*: Hello world was sent.");
+  assert.deepEqual(calls.filter((c) => c.body.thread_ts === ts).map((c) => c.body.text), ["from the card author"]);
+  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "1" }, "T1");
+  assert.deepEqual(sent.at(-1), ["card", "reply", "n1", "1"]);
 });
 
 test("long words are split into blocks of at most 3,000 characters and cut past the cap", () => {
@@ -137,7 +173,8 @@ test("long words are split into blocks of at most 3,000 characters and cut past 
   assert.ok(blocks.length > 1 && blocks.length <= 50);
   assert.ok(blocks.every((b) => b.length <= 3000));
   assert.match(blocks.at(-1) as string, /rest of this card is on your Mac/);
-  assert.equal(cardText({ title: "A *b*", body: "x" }), "*A b*\nx");
+  const longTitle = "word ".repeat(100);
+  assert.ok(cardText({ title: longTitle, from: "DOTF-1" }).length <= 175);
 });
 
 test("tokens never reach a log", () => {
