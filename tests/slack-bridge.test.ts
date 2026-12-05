@@ -1,32 +1,106 @@
-// Behavior checks for home/slack-bridge/bridge.ts, from the plan's intent: the
-// captain's own direct messages reach the first mate, replies and cards come
-// back as words, nobody else is heard, and a dropped Slack connection recovers.
-// Stand-ins: a recording `infinitary-axi` script (the real command refuses
-// programs Infinitary started) and a recording Slack Web API and socket.
+// Behavior checks for home/slack-bridge/bridge.ts. Each test names the intent it
+// holds: the bridge's plan (the captain's own direct messages reach the first
+// mate, replies and cards come back as words, nobody else is heard, a dropped
+// Slack connection recovers) or a later ask of the captain's, named where used.
+// Stand-ins: a first mate and card board answering as `infinitary-axi --json`
+// does (the real command refuses programs Infinitary started), and a recording
+// Slack Web API and socket.
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import {
-  Bridge, acceptsEvent, axiOf, blocksOf, cardText, redact, socketLoop, type Axi, type Web,
+  Bridge, acceptsEvent, axiOf, blocksOf, cardText, plain, redact, sentencesOf, socketLoop, type Axi, type Web,
 } from "../home/slack-bridge/bridge.ts";
 
 const who = { teamId: "T1", memberId: "U1" };
 const dm = { type: "message", channel_type: "im", user: "U1", team: "T1", text: "hello", ts: "100.1", channel: "D1" };
 const dir = () => mkdtempSync(join(tmpdir(), "slack-bridge-test."));
+/** A Slack message time, as Slack writes it: seconds with six decimals. */
+const slackTs = (secondsAgo = 0) => (Date.now() / 1000 - secondsAgo).toFixed(6);
+/** Waits for a condition instead of a fixed time, so a busy computer only makes a test slower. */
+const until = async (done: () => boolean) => {
+  for (let i = 0; i < 10_000 && !done(); i++) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(done(), "waited at least ten seconds for it");
+};
+
+/** Every bridge a test made. Emptied after it, so a failed test's bridge stops looking for answers and the run can end. */
+const bridges: Bridge[] = [];
+afterEach(() => {
+  for (const bridge of bridges.splice(0)) bridge.state.inbox = [];
+});
 
 function rig(axi: Axi, extra: Record<string, unknown> = {}) {
   const calls: { method: string; body: any }[] = [];
+  /** What Slack keeps: the direct message's history, and each thread by its first message's time. `refusals` posts fail first. */
+  const slack = { history: [] as object[], threads: {} as Record<string, object[]>, refusals: 0 };
   let n = 0;
   const web: Web = async (method, body) => {
+    // As the real wrapper fails when Slack answers with an error.
+    if (method === "chat.postMessage" && slack.refusals > 0 && slack.refusals--) throw new Error("slack chat.postMessage: service_unavailable");
     calls.push({ method, body });
+    if (method === "conversations.history") return { ok: true, messages: slack.history };
+    if (method === "conversations.replies") return { ok: true, messages: slack.threads[body.ts as string] ?? [] };
     return { ok: true, ts: `9${++n}.0`, channel: { id: "D1" } };
   };
-  const stateFile = join(dir(), "state.json");
-  const bridge = new Bridge({ who, web, axi, stateFile, log: () => {}, replyPollMs: 1, ...extra });
-  return { bridge, calls, stateFile };
+  const stateFile = (extra.stateFile as string | undefined) ?? join(dir(), "state.json");
+  const bridge = new Bridge({ who, web, axi, log: () => {}, replyPollMs: 1, ...extra, stateFile });
+  bridges.push(bridge);
+  const posts = () => calls.filter((c) => c.method === "chat.postMessage").map((c) => c.body.text as string);
+  return { bridge, calls, posts, slack, stateFile };
+}
+
+type Card = { id: string; kind: string; title: string; from: string };
+
+/**
+ * A stand-in first mate and card board. Answer shapes follow the app's command:
+ * `say` prints `{ sent, to }`, `api <request>` prints `{ channel, value }`, and
+ * the conversation's rounds are newest first, each with `id`, `at`, `kind`,
+ * `you` and `reply` (null until the first mate answers). The app keeps a
+ * turn's reply beside the newest message it read, never beside an older one.
+ */
+function firstMate(answer: (words: string) => string | null = () => "On it.") {
+  const mate = {
+    said: [] as string[],
+    asked: [] as string[][],
+    rounds: [] as { id: string; at: number; kind: string; you: string; reply: { text: string; words?: string; eligibility?: string } | null; through: string }[],
+    cards: [] as Card[],
+    actions: {} as Record<string, { id: string; label: string }[]>,
+    threads: {} as Record<string, { who: string; text: string }[]>,
+    unreachable: false,
+    reply(words: string, text: string) {
+      (mate.rounds.find((r) => r.you === words && !r.reply) as { reply: unknown }).reply = { text };
+    },
+    axi: (async (a: string[]) => {
+      mate.asked.push(a);
+      if (mate.unreachable) throw new Error(`${a[0]} failed: error: infinitary-axi could not reach Infinitary\ncode: NO_CHANNEL`);
+      if (a[0] === "say") {
+        const words = a.at(-1) as string;
+        mate.said.push(words);
+        const text = answer(words);
+        mate.rounds.unshift({ id: `ask-${mate.rounds.length + 1}`, at: Date.now(), kind: "message", you: words, reply: text === null ? null : { text }, through: "command" });
+        return { sent: "yes", to: "your first mate" };
+      }
+      if (a[0] === "api") return { channel: a[1], value: { rounds: mate.rounds } };
+      if (a[1] === "list") return { cards: mate.cards };
+      if (a[1] === "show") return { id: a[2], actions: mate.actions[a[2] as string] ?? [] };
+      if (a[1] === "thread") return { replies: mate.threads[a[2] as string] ?? [] };
+      return {};
+    }) as Axi,
+  };
+  return mate;
+}
+
+/** Resolves once the bridge has looked for answers a few more times: a line it should not send would be out by then. */
+async function looksAgain(mate: ReturnType<typeof firstMate>) {
+  const looks = () => mate.asked.filter((a) => a[0] === "api").length;
+  const seen = looks();
+  await until(() => looks() > seen + 2);
 }
 
 test("only the captain's plain direct message counts", () => {
@@ -38,133 +112,375 @@ test("only the captain's plain direct message counts", () => {
   assert.equal(acceptsEvent({ ...dm, bot_id: "B1" }, "T1", who), false);
 });
 
-test("a direct message is acknowledged with a reply, reaches the first mate and its reply is posted", async () => {
-  const sent: string[][] = [];
-  const { bridge, calls, stateFile } = rig(async (a) => {
-    sent.push(a);
-    return { sent: "yes", reply: "On it." };
-  });
+// The captain's ask: one sentence, then wait for their reply. One message in, one line back.
+test("a direct message reaches the first mate and gets exactly one line back, its answer", async () => {
+  const mate = firstMate();
+  const { bridge, posts, stateFile } = rig(mate.axi);
   await bridge.handleEvent(dm, "T1");
-  assert.deepEqual(sent, [["say", "hello", "--wait", "--for", "50"]]);
-  assert.deepEqual(calls.map((c) => [c.method, c.body.text]), [
-    ["chat.postMessage", "Got your message."],
-    ["chat.postMessage", "On it."],
-  ]);
+  await bridge.idle();
+  assert.deepEqual(mate.asked[0], ["say", "--", "hello"]);
+  assert.deepEqual(posts(), ["On it."]);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
 });
 
-test("a message from someone else reaches nothing", { timeout: 5000 }, async () => {
-  const sent: string[][] = [];
-  const { bridge, calls } = rig(async (a) => (sent.push(a), {}));
+// The goal: every message gets the first mate's answer, also when Slack cannot take the line at first.
+test("an answer Slack could not take is sent again until it goes out, once", { timeout: 30_000 }, async () => {
+  const mate = firstMate();
+  const { bridge, posts, slack } = rig(mate.axi);
+  slack.refusals = 2;
+  await bridge.handleEvent(dm, "T1");
+  await bridge.idle();
+  assert.deepEqual(posts(), ["On it."]);
+  assert.deepEqual(mate.said, ["hello"]);
+});
+
+test("a message from someone else reaches nothing", { timeout: 30_000 }, async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
   await bridge.handleEvent({ ...dm, user: "U9" }, "T1");
-  assert.deepEqual(sent, []);
+  assert.deepEqual(mate.asked, []);
   assert.deepEqual(calls, []);
 });
 
-test("a message is acknowledged at once even while an earlier one waits on the first mate", { timeout: 5000 }, async () => {
-  let release: (v: unknown) => void = () => {};
-  const { bridge, calls } = rig((a) => (a[1] === "slow" ? new Promise((r) => (release = r)) : Promise.resolve({ reply: "ok" })));
-  const first = bridge.handleEvent({ ...dm, text: "slow", ts: "1.1" }, "T1");
-  await new Promise((r) => setTimeout(r, 20));
-  const second = bridge.handleEvent({ ...dm, text: "next", ts: "2.2" }, "T1");
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(calls.filter((c) => c.body.text === "Got your message.").length, 2);
-  assert.ok(calls.every((c) => c.method !== "reactions.add"));
-  release({ reply: "late" });
-  await first;
-  await second;
+// The goal: every message the captain sends gets the first mate's answer. The captain writes in bursts, and the
+// app keeps a turn's reply beside the newest message it read: that one line answers the burst.
+test("messages sent in a burst reach the first mate without waiting on each other, and one reply answers them all", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi, { nudgeMs: 0 });
+  await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
+  await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
+  await bridge.handleEvent({ ...dm, text: "three", ts: "3.3" }, "T1");
+  assert.deepEqual(mate.said, ["one", "two", "three"]);
+  await until(() => posts().length === 1);
+  await looksAgain(mate);
+  assert.deepEqual(posts(), ["Working on it."]);
+  mate.reply("three", "All three are filed.");
+  await bridge.idle();
+  assert.deepEqual(posts(), ["Working on it.", "All three are filed."]);
+});
+
+// The goal: every message gets the first mate's answer. A first mate paused on a spent allowance keeps the
+// message, says so in the app's own words, and answers hours later.
+test("a paused first mate's receipt is passed on once, and its answer still comes when it is back", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi);
+  const receipt = {
+    text: "Your message is saved. Claude has used up its allowance (resets Fri). Your first mate answers it when the allowance resets, or choose another model for your first mate in Settings, under Intelligence.",
+    eligibility: "queued",
+  };
+  await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
+  await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
+  for (const round of mate.rounds) round.reply = receipt;
+  await until(() => posts().length === 1);
+  await looksAgain(mate);
+  assert.deepEqual(posts(), ["Your message is saved.\n_2 more waiting - reply ok for the next._"]);
+  mate.rounds[0].reply = { text: "Both are done.", eligibility: "completed" };
+  await bridge.idle();
+  assert.deepEqual(posts().slice(1), ["Both are done."]);
 });
 
 test("a retried Slack delivery of one message is sent once", async () => {
-  const sent: string[][] = [];
-  const { bridge } = rig(async (a) => (sent.push(a), { reply: "ok" }));
+  const mate = firstMate();
+  const { bridge } = rig(mate.axi);
   await bridge.handleEvent(dm, "T1");
   await bridge.handleEvent(dm, "T1");
-  assert.equal(sent.length, 1);
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["hello"]);
 });
 
-test("a reply that takes longer than the wait is found by polling the last turn", async () => {
-  let polls = 0;
-  const { bridge, calls } = rig(async (a) => {
-    if (a[0] === "say") return { reply: "none yet after 50 s" };
-    return ++polls < 3 ? { you: "hello", reply: null } : { you: "hello", reply: { text: "Done." } };
-  });
+// The captain asked why no answer came: silence must mean nothing, so slow work says so once, then answers.
+test("an answer that is slow gets one line saying so, then the answer when it comes", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi, { nudgeMs: 0 });
   await bridge.handleEvent(dm, "T1");
-  assert.equal(calls.at(-1)?.body.text, "Done.");
-  assert.equal(polls, 3);
+  await until(() => posts().length === 1);
+  await looksAgain(mate);
+  assert.deepEqual(posts(), ["Working on it."]);
+  mate.reply("hello", "Done.");
+  await bridge.idle();
+  assert.deepEqual(posts(), ["Working on it.", "Done."]);
+});
+
+// The cause of the unanswered evening was a sleeping Mac, which cannot finish an answer it owes.
+test("the computer is held awake while a message waits for its answer, and released once it is answered", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const held: boolean[] = [];
+  const { bridge } = rig(mate.axi, { awake: (owed: boolean) => held.push(owed) });
+  await bridge.handleEvent(dm, "T1");
+  await looksAgain(mate);
+  assert.deepEqual([...new Set(held)], [true]);
+  mate.reply("hello", "Done.");
+  await bridge.idle();
+  assert.equal(held.at(-1), false);
+});
+
+// The captain's ask: one sentence at a time, the next only after their reply.
+test("a long answer comes one sentence per reply, a bare ok asks for the next, and new words drop the rest", async () => {
+  const mate = firstMate((words) =>
+    words === "status?" ? "I filed it. The fix is in review. It merges after your click." : "Okay.",
+  );
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, text: "status?", ts: "1.1" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(posts(), ["I filed it.\n_2 more waiting - reply ok for the next._"]);
+  await bridge.handleEvent({ ...dm, text: "ok", ts: "2.1" }, "T1");
+  await bridge.idle();
+  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply ok for the next._");
+  assert.deepEqual(mate.said, ["status?"]);
+  await bridge.handleEvent({ ...dm, text: "thanks", ts: "3.1" }, "T1");
+  await bridge.idle();
+  assert.equal(posts().at(-1), "Okay.");
+  await bridge.handleEvent({ ...dm, text: "ok", ts: "4.1" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["status?", "thanks", "ok"]);
+  assert.equal(posts().length, 4);
+});
+
+// The captain's ask: anything long comes as a link, and a link must arrive whole to open.
+test("words are cut into short sentences, but never inside a link, a list number or a figure", () => {
+  const link = `https://example.com/evidence/${"a".repeat(320)}?page=2.5`;
+  assert.deepEqual(sentencesOf(`See ${link} for the proof. Then reply.`), [`See ${link} for the proof.`, "Then reply."]);
+  assert.deepEqual(sentencesOf("1. Merge it\n2. Wait 2.5 hours"), ["1. Merge it", "2. Wait 2.5 hours"]);
+  const long = sentencesOf(`${"word ".repeat(100)}end.`)[0] as string;
+  assert.equal(long.length, 300);
+  assert.ok(long.endsWith("..."));
+});
+
+// The goal: every message gets an answer. Slack escapes &, < and > and wraps links; a leading dash reads as a flag to the command.
+test("the captain's words reach the first mate as typed", async () => {
+  assert.equal(plain("a &amp; b &lt;c&gt; <https://x.example/a|x.example/a>"), "a & b <c> https://x.example/a");
+  const mate = firstMate();
+  const { bridge } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, text: "- fix &amp; ship" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.asked[0], ["say", "--", "- fix & ship"]);
+});
+
+// The cause of the unanswered evening: the Mac slept, and what Slack could not deliver was never read back.
+test("a message sent while the connection was down is found afterwards and answered once", async () => {
+  const mate = firstMate((words) => `Answer to ${words}.`);
+  const { bridge, posts, slack } = rig(mate.axi);
+  const first = { ...dm, text: "before", ts: slackTs(600) };
+  await bridge.handleEvent(first, "T1");
+  await bridge.idle();
+  const missed = { type: "message", user: "U1", team: "T1", text: "during", ts: slackTs(300) };
+  // Slack lists the newest first, and the bridge's own posts among them.
+  slack.history = [{ type: "message", bot_id: "B1", user: "U8", text: "Answer to before.", ts: slackTs(590) }, missed, first];
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["before", "during"]);
+  assert.deepEqual(posts(), ["Answer to before.", "Answer to during."]);
+  await bridge.handleEvent({ ...missed, channel_type: "im", channel: "D1" }, "T1");
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["before", "during"]);
+});
+
+// The goal: every message gets an answer, soon. A connection can stop delivering without closing or a sleep.
+test("a message a live connection never delivered asks for a new connection; one found right after connecting does not", async () => {
+  const mate = firstMate();
+  const { bridge, slack } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, ts: slackTs(600) }, "T1");
+  slack.history = [{ type: "message", user: "U1", team: "T1", text: "sent before the connection", ts: slackTs(300) }];
+  await bridge.sweep(true);
+  assert.equal(bridge.takeStale(), false);
+  slack.history = [{ type: "message", user: "U1", team: "T1", text: "never delivered", ts: slackTs(200) }];
+  await bridge.sweep();
+  assert.equal(bridge.takeStale(), true);
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["hello", "sent before the connection", "never delivered"]);
+});
+
+test("the first sweep listens from now and replays nothing older", async () => {
+  const mate = firstMate();
+  const { bridge, slack, stateFile } = rig(mate.axi);
+  slack.history = [{ type: "message", user: "U1", team: "T1", text: "old words", ts: slackTs(3600) }];
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.said, []);
+  // A state file written before the sweep existed names only its last handled message.
+  writeFileSync(stateFile, JSON.stringify({ cards: {}, channel: "D1", lastHandled: slackTs(120) }));
+  const upgraded = rig(mate.axi, { stateFile });
+  upgraded.slack.history = [
+    { type: "message", user: "U1", team: "T1", text: "new words", ts: slackTs(60) },
+    { type: "message", user: "U1", team: "T1", text: "handled words", ts: slackTs(180) },
+  ];
+  await upgraded.bridge.sweep();
+  await upgraded.bridge.idle();
+  assert.deepEqual(mate.said, ["new words"]);
+});
+
+// The goal: every message gets the first mate's answer, also when the app is closed or its command is switched off.
+test("while the first mate cannot be reached messages are kept, the captain is told once, and they are passed on in order later", async () => {
+  const mate = firstMate((words) => `Answer to ${words}.`);
+  const { bridge, posts } = rig(mate.axi);
+  mate.unreachable = true;
+  await bridge.handleEvent({ ...dm, text: "one", ts: slackTs(2) }, "T1");
+  await bridge.handleEvent({ ...dm, text: "two", ts: slackTs(1) }, "T1");
+  assert.deepEqual(posts(), ["I cannot reach your first mate right now. I will pass your message on when I can."]);
+  assert.deepEqual(mate.said, []);
+  mate.unreachable = false;
+  await bridge.retry();
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["one", "two"]);
+  assert.deepEqual(posts().slice(1), ["Answer to one.", "Answer to two."]);
+});
+
+test("a bridge restarted while a message waits for its answer does not send the words again", async () => {
+  const mate = firstMate(() => null);
+  const before = rig(mate.axi, { replyGiveUpMs: 20 });
+  await before.bridge.handleEvent({ ...dm, ts: slackTs(5) }, "T1");
+  await until(() => mate.said.length === 1);
+  const after = rig(mate.axi, { stateFile: before.stateFile });
+  mate.reply("hello", "Done.");
+  await after.bridge.sweep();
+  await after.bridge.idle();
+  assert.deepEqual(mate.said, ["hello"]);
+  assert.deepEqual(after.posts(), ["Done."]);
+  await before.bridge.idle();
 });
 
 // Card shapes follow `infinitary-axi card list` and `card show` rows.
 const decision = {
   list: { id: "c1", kind: "decision", title: "Merge the Slack bridge fix? It is ready.", from: "DOTF-13" },
-  show: { id: "c1", actions: [{ id: "merge", label: "Merge", recommended: true }, { id: "wait", label: "Not yet", recommended: false }] },
+  actions: [{ id: "merge", label: "Merge", recommended: true }, { id: "wait", label: "Not yet", recommended: false }],
 };
+const note = { id: "n1", kind: "note", title: "Hello world was sent.", from: "DOTF-13" };
+
+function board(...cards: Card[]) {
+  const mate = firstMate();
+  mate.cards = cards;
+  mate.actions.c1 = decision.actions;
+  return mate;
+}
 
 test("a card is one sentence per task, posted once, edited when revised, and marked closed when it ends", async () => {
-  let cards = [decision.list];
-  const { bridge, calls } = rig(async (a) => {
-    if (a[1] === "list") return { cards };
-    if (a[1] === "show") return decision.show;
-    return { replies: [] };
-  });
+  const mate = board(decision.list);
+  const { bridge, calls } = rig(mate.axi);
   await bridge.syncCards();
   await bridge.syncCards();
   assert.deepEqual(calls.map((c) => c.method), ["conversations.open", "chat.postMessage"]);
   assert.equal(calls[1].body.text, "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet");
-  cards = [{ ...decision.list, title: "Merge now?" }];
+  mate.cards = [{ ...decision.list, title: "Merge now?" }];
   await bridge.syncCards();
   assert.equal(calls.at(-1)?.method, "chat.update");
-  cards = [];
+  mate.cards = [];
   await bridge.syncCards();
   assert.equal(calls.at(-1)?.method, "chat.update");
   assert.match(calls.at(-1)?.body.text, /closed/);
 });
 
+// The captain's ask: never many messages at once, and no line for a card that already closed.
+test("cards come one per reply, and a card that closed while it waited is never posted", async () => {
+  const second = { id: "c2", kind: "note", title: "Tests passed.", from: "DOTF-14" };
+  const third = { id: "c3", kind: "note", title: "Rebuild finished.", from: "DOTF-16" };
+  const mate = board(decision.list, second, third);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  assert.deepEqual(posts(), [
+    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_2 more waiting - reply ok for the next._",
+  ]);
+  mate.cards = [decision.list, third];
+  await bridge.handleEvent({ ...dm, text: "Okay", ts: "101.1" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(posts().slice(1), ["*DOTF-16*: Rebuild finished."]);
+  assert.deepEqual(mate.said, []);
+  assert.equal(bridge.state.cards.c2, undefined);
+});
+
 test("replying with a number or a label in a decision's thread presses that choice", async () => {
-  const sent: string[][] = [];
-  const { bridge, calls } = rig(async (a) => {
-    sent.push(a);
-    if (a[1] === "list") return { cards: [decision.list] };
-    if (a[1] === "show") return decision.show;
-    return { replies: [] };
-  });
+  const mate = board(decision.list);
+  const { bridge, calls } = rig(mate.axi);
   await bridge.syncCards();
   const ts = bridge.state.cards.c1.ts;
   await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "2" }, "T1");
-  assert.deepEqual(sent.at(-1), ["card", "act", "c1", "wait"]);
+  assert.deepEqual(mate.asked.at(-1), ["card", "act", "c1", "wait"]);
   assert.equal(calls.at(-1)?.body.text, "Chose: Not yet");
+  assert.equal(calls.at(-1)?.body.thread_ts, ts);
   await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "Merge" }, "T1");
-  assert.deepEqual(sent.at(-1), ["card", "act", "c1", "merge"]);
+  assert.deepEqual(mate.asked.at(-1), ["card", "act", "c1", "merge"]);
+});
+
+// The captain's ask, one sentence per reply: a choice is a reply, so the next line is its one answer.
+test("a choice made while lines wait is confirmed on the card's own line, and the next line follows", async () => {
+  const mate = board(decision.list, note);
+  const { bridge, calls, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "1" }, "T1");
+  await bridge.idle();
+  assert.ok(mate.asked.some((a) => a.join(" ") === "card act c1 merge"));
+  const edit = calls.find((c) => c.method === "chat.update");
+  assert.equal(edit?.body.ts, ts);
+  assert.equal(edit?.body.text, "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_Chose: Merge_");
+  assert.deepEqual(posts().slice(1), ["*DOTF-13*: Hello world was sent."]);
+});
+
+// The captain's report of an action from Slack that got stuck: an Allow on a secret waits for the Mac's own
+// confirmation. The card's choices are the app's: `allow-once:`, `deny:` and `allow-always:` with an id.
+test("a secret's allow choices say they are confirmed on the Mac, on the card and again after the press", async () => {
+  const mate = board({ id: "s1", kind: "decision", title: "Give the deploy key secret to “Publish the site”?", from: "DOTF-13" });
+  mate.actions.s1 = [
+    { id: "allow-once:828d5e9e-7659-4618-bc54-24510bd15da9", label: "Allow once" },
+    { id: "deny:13bb6ae6-3d30-4055-864c-0a3dd8c8cbe4", label: "Don't allow" },
+    { id: "allow-always:d0fcc18a-7da7-495b-bc72-466d21dbf67a", label: "Always allow this" },
+  ];
+  const { bridge, calls, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  assert.equal(
+    posts()[0],
+    "*DOTF-13*: Give the deploy key secret to “Publish the site”?\n1. Allow once (confirm on your Mac)\n2. Don't allow\n3. Always allow this (confirm on your Mac)",
+  );
+  const ts = bridge.state.cards.s1.ts;
+  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "Allow once" }, "T1");
+  assert.deepEqual(mate.asked.at(-1), ["card", "act", "s1", "allow-once:828d5e9e-7659-4618-bc54-24510bd15da9"]);
+  assert.equal(calls.at(-1)?.body.text, "Chose: Allow once. Now confirm it on your Mac with Touch ID or your password.");
+  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "2" }, "T1");
+  assert.equal(calls.at(-1)?.body.text, "Chose: Don't allow");
 });
 
 test("words that name no choice are sent to the card as a reply, with a hint to decide by number", async () => {
-  const sent: string[][] = [];
-  const { bridge, calls } = rig(async (a) => {
-    sent.push(a);
-    if (a[1] === "list") return { cards: [decision.list] };
-    if (a[1] === "show") return decision.show;
-    return { replies: [] };
-  });
+  const mate = board(decision.list);
+  const { bridge, calls } = rig(mate.axi);
   await bridge.syncCards();
   await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: bridge.state.cards.c1.ts, text: "why so late?" }, "T1");
-  assert.deepEqual(sent.at(-1), ["card", "reply", "c1", "why so late?"]);
+  assert.deepEqual(mate.asked.at(-1), ["card", "reply", "c1", "--", "why so late?"]);
   assert.match(calls.at(-1)?.body.text, /number or a label/);
 });
 
-test("a note has no choices, and the author's thread lines come back in its thread", async () => {
-  const sent: string[][] = [];
-  const { bridge, calls } = rig(async (a) => {
-    sent.push(a);
-    if (a[1] === "list") return { cards: [{ id: "n1", kind: "note", title: "Hello world was sent.", from: "DOTF-13" }] };
-    if (a[1] === "show") return { id: "n1", actions: [] };
-    return { replies: [{ who: "captain", text: "mine" }, { who: "crew", text: "from the card author" }] };
-  });
+test("a note has no choices, and its author's later thread lines wait for the captain's reply, then come in its thread", async () => {
+  const mate = board(note);
+  mate.threads.n1 = [{ who: "captain", text: "mine" }, { who: "crew", text: "said before the card reached Slack" }];
+  const { bridge, posts, calls } = rig(mate.axi);
   await bridge.syncCards();
   const ts = bridge.state.cards.n1.ts;
-  assert.equal(calls[1].body.text, "*DOTF-13*: Hello world was sent.");
+  assert.deepEqual(posts(), ["*DOTF-13*: Hello world was sent."]);
+  mate.threads.n1 = [...mate.threads.n1, { who: "crew", text: "from the card author" }];
+  await bridge.syncCards();
+  assert.equal(posts().length, 1);
+  await bridge.handleEvent({ ...dm, ts: "101.1", text: "ok" }, "T1");
   assert.deepEqual(calls.filter((c) => c.body.thread_ts === ts).map((c) => c.body.text), ["from the card author"]);
-  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "1" }, "T1");
-  assert.deepEqual(sent.at(-1), ["card", "reply", "n1", "1"]);
+  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "1" }, "T1");
+  assert.deepEqual(mate.asked.at(-1), ["card", "reply", "n1", "--", "1"]);
+});
+
+// The cause of the unanswered evening, for a card's thread: Slack keeps thread replies apart from the direct message's history.
+test("words typed in a card's thread while the connection was down reach the card afterwards", async () => {
+  const mate = board(note);
+  const { bridge, slack } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, ts: slackTs(600) }, "T1");
+  await bridge.idle();
+  await bridge.syncCards();
+  await bridge.handleEvent({ ...dm, text: "ok", ts: slackTs(500) }, "T1");
+  await bridge.idle();
+  const ts = bridge.state.cards.n1.ts;
+  slack.threads[ts] = [
+    { type: "message", bot_id: "B1", text: "*DOTF-13*: Hello world was sent.", ts },
+    { type: "message", user: "U1", team: "T1", text: "thanks, noted", ts: slackTs(200), thread_ts: ts },
+  ];
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.asked.filter((a) => a[1] === "reply"), [["card", "reply", "n1", "--", "thanks, noted"]]);
 });
 
 test("long words are split into blocks of at most 3,000 characters and cut past the cap", () => {
@@ -187,54 +503,94 @@ test("the command wrapper passes words as arguments and asks for JSON", async ()
   const script = join(d, "infinitary-axi");
   writeFileSync(script, `#!/bin/sh\nfor a in "$@"; do printf '[%s]' "$a" >> '${log}'; done; echo >> '${log}'\necho '{"reply":"hi"}'\n`);
   chmodSync(script, 0o755);
-  const out = await axiOf(script)(["say", "a b; $(touch x)", "--wait"]);
+  const out = await axiOf(script)(["say", "--", "- a b; $(touch x)"]);
   assert.deepEqual(out, { reply: "hi" });
-  assert.equal(readFileSync(log, "utf8").trim(), "[say][a b; $(touch x)][--wait][--json]");
+  await axiOf(script)(["card", "list"]);
+  // The app's command reads nothing after `--` as a flag, so `--json` must come before it.
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["[say][--json][--][- a b; $(touch x)]", "[card][list][--json]"]);
 });
 
-test("a dropped connection reconnects, events are acknowledged, and a refresh opens the next socket first", async () => {
+/** Stands in for the WebSocket and `apps.connections.open` while `run` drives a socket loop. */
+async function withSockets(run: (sockets: FakeSocket[]) => Promise<void>) {
   const sockets: FakeSocket[] = [];
-  class FakeSocket {
-    sent: string[] = [];
-    closed = false;
-    onmessage: ((m: { data: string }) => void) | null = null;
-    onerror: (() => void) | null = null;
-    onclose: (() => void) | null = null;
-    url: string;
-    constructor(url: string) {
-      this.url = url;
-      sockets.push(this);
-      setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "hello" }) }), 1);
-    }
-    send(s: string) { this.sent.push(s); }
-    close() { this.closed = true; this.onclose?.(); }
-  }
   const realWs = globalThis.WebSocket;
   const realFetch = globalThis.fetch;
-  (globalThis as any).WebSocket = FakeSocket;
+  (globalThis as any).WebSocket = class extends FakeSocket {
+    constructor(url: string) {
+      super(url);
+      sockets.push(this);
+    }
+  };
   globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true, url: "wss://stand-in" }))) as typeof fetch;
-  const events: unknown[] = [];
-  let stop = false;
-  const loop = socketLoop({ appToken: "xapp-x", base: "http://stand-in", onEvent: (e) => events.push(e), log: () => {}, stopped: () => stop });
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   try {
-    await wait(30);
-    sockets[0].onmessage?.({ data: JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { text: "x" } } }) });
-    assert.deepEqual(sockets[0].sent, [JSON.stringify({ envelope_id: "e1" })]);
-    assert.equal(events.length, 1);
-    sockets[0].onmessage?.({ data: JSON.stringify({ type: "disconnect", reason: "refresh_requested" }) });
-    await wait(30);
-    assert.equal(sockets.length, 2);
-    assert.equal(sockets[0].closed, true);
-    sockets[1].close();
-    await wait(1200);
-    assert.equal(sockets.length, 3);
+    await run(sockets);
   } finally {
-    stop = true;
-    await loop;
     (globalThis as any).WebSocket = realWs;
     globalThis.fetch = realFetch;
   }
+}
+
+class FakeSocket {
+  sent: string[] = [];
+  closed = false;
+  onmessage: ((m: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  url: string;
+  constructor(url: string) {
+    this.url = url;
+    setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "hello" }) }), 1);
+  }
+  send(s: string) { this.sent.push(s); }
+  close() { this.closed = true; this.onclose?.(); }
+}
+
+test("a dropped connection reconnects, events are acknowledged, and a refresh opens the next socket first", async () => {
+  await withSockets(async (sockets) => {
+    const events: unknown[] = [];
+    const log: string[] = [];
+    let stop = false;
+    const loop = socketLoop({ appToken: "xapp-x", base: "http://stand-in", onEvent: (e) => events.push(e), log: (line) => log.push(line), stopped: () => stop });
+    try {
+      await until(() => log.includes("connected to Slack"));
+      sockets[0].onmessage?.({ data: JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { text: "x" } } }) });
+      assert.deepEqual(sockets[0].sent, [JSON.stringify({ envelope_id: "e1" })]);
+      assert.equal(events.length, 1);
+      sockets[0].onmessage?.({ data: JSON.stringify({ type: "disconnect", reason: "refresh_requested" }) });
+      await until(() => log.includes("connection refreshed"));
+      assert.equal(sockets.length, 2);
+      assert.equal(sockets[0].closed, true);
+      sockets[1].close();
+      await until(() => sockets.length === 3);
+    } finally {
+      stop = true;
+      await loop;
+    }
+  });
+});
+
+// The cause of the unanswered evening: after a sleep the old connection is dead, and nothing read back what it missed.
+test("after the computer sleeps the connection is replaced at once, and each new connection asks for what was missed", async () => {
+  await withSockets(async (sockets) => {
+    let clock = 1_000_000;
+    let connects = 0;
+    let stop = false;
+    const loop = socketLoop({
+      appToken: "xapp-x", base: "http://stand-in", onEvent: () => {}, onConnect: () => connects++,
+      log: () => {}, stopped: () => stop, now: () => clock,
+    });
+    try {
+      await until(() => connects === 1);
+      // Half an hour passes between two looks of the loop, as it does across a sleep.
+      clock += 30 * 60 * 1000;
+      await until(() => connects === 2);
+      assert.equal(sockets[0].closed, true);
+      assert.equal(sockets.length, 2);
+    } finally {
+      stop = true;
+      await loop;
+    }
+  });
 });
 
 test("started through a symlink in a folder with a space, the program runs instead of exiting silently", () => {
@@ -248,4 +604,128 @@ test("started through a symlink in a folder with a space, the program runs inste
   });
   assert.equal(r.status, 78);
   assert.match(r.stderr, /Missing .*config\.json/);
+});
+
+/**
+ * A local Slack: the Web API methods the bridge calls and a Socket Mode
+ * WebSocket that says hello and delivers events, as Slack's does.
+ */
+async function standInSlack() {
+  const slack = {
+    posts: [] as string[],
+    /** The captain's messages Slack keeps, newest first. */
+    history: [] as { type: string; user: string; team: string; text: string; ts: string }[],
+    socket: undefined as Socket | undefined,
+    connections: 0,
+    base: "",
+    frame(message: object) {
+      const body = Buffer.from(JSON.stringify(message));
+      const head = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
+      slack.socket?.write(Buffer.concat([head, body]));
+    },
+    deliver(text: string) {
+      const event = { type: "message", channel_type: "im", user: "U1", team: "T1", channel: "D1", text, ts: slackTs() };
+      slack.history.unshift(event);
+      slack.frame({ type: "events_api", envelope_id: `e-${event.ts}`, payload: { team_id: "T1", event } });
+    },
+    close: () => new Promise((r) => (slack.socket?.destroy(), server.closeAllConnections(), server.close(r))),
+  };
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      const method = (req.url as string).split("/").pop();
+      const body = raw ? JSON.parse(raw) : {};
+      let answer: object = { ok: true };
+      if (method === "apps.connections.open") answer = { ok: true, url: `${slack.base.replace("http", "ws")}/socket` };
+      if (method === "conversations.open") answer = { ok: true, channel: { id: "D1" } };
+      if (method === "conversations.history")
+        answer = { ok: true, messages: slack.history.filter((m) => Number(m.ts) > Number(body.oldest)) };
+      if (method === "conversations.replies") answer = { ok: true, messages: [] };
+      if (method === "chat.postMessage") {
+        slack.posts.push(body.text);
+        answer = { ok: true, ts: slackTs() };
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(answer));
+    });
+  });
+  server.on("upgrade", (req, socket: Socket) => {
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on("error", () => {});
+    slack.socket = socket;
+    slack.connections++;
+    slack.frame({ type: "hello" });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  slack.base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  return slack;
+}
+
+/** A command that answers as `infinitary-axi --json` does and keeps the conversation in a file. */
+function standInCommand(folder: string) {
+  const rounds = join(folder, "rounds.json");
+  const script = join(folder, "command.mjs");
+  writeFileSync(rounds, "[]");
+  writeFileSync(script, `
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2).filter((a) => a !== "--json");
+const rounds = JSON.parse(readFileSync(${JSON.stringify(rounds)}, "utf8"));
+let out = {};
+if (args[0] === "say") {
+  const you = args.at(-1);
+  rounds.unshift({ id: "ask-" + (rounds.length + 1), at: Date.now(), kind: "message", you, reply: { text: "Heard: " + you + "." }, through: "command" });
+  writeFileSync(${JSON.stringify(rounds)}, JSON.stringify(rounds));
+  out = { sent: "yes", to: "your first mate" };
+} else if (args[0] === "api") out = { channel: args[1], value: { rounds } };
+else if (args[0] === "card") out = { cards: [] };
+else if (args[0] === "watch") await new Promise((r) => setTimeout(r, 1000));
+console.log(JSON.stringify(out));
+`);
+  const command = join(folder, "infinitary-axi");
+  writeFileSync(command, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`);
+  chmodSync(command, 0o755);
+  return { command, said: () => (JSON.parse(readFileSync(rounds, "utf8")) as { you: string }[]).map((r) => r.you).reverse() };
+}
+
+// The goal, end to end on the program launchd runs: every message the captain sends gets the first mate's
+// answer, one line each, also a message sent while the connection was down.
+test("the running program answers a direct message, and after its connection drops answers the one sent meanwhile", { timeout: 120_000 }, async (t) => {
+  const slack = await standInSlack();
+  const home = dir();
+  const { command, said } = standInCommand(home);
+  writeFileSync(join(home, "config.json"), JSON.stringify(who));
+  const program = spawn(process.execPath, [join(import.meta.dirname, "../home/slack-bridge/bridge.ts")], {
+    env: {
+      ...process.env,
+      SLACK_BRIDGE_HOME: home,
+      SLACK_API_BASE: slack.base,
+      SLACK_BRIDGE_BOT_TOKEN: "xoxb-stand-in",
+      SLACK_BRIDGE_APP_TOKEN: "xapp-stand-in",
+      INFINITARY_AXI: command,
+    },
+  });
+  let log = "";
+  program.stdout.on("data", (chunk) => (log += chunk));
+  program.stderr.on("data", (chunk) => (log += chunk));
+  const reaches = async (what: string, done: () => boolean) => {
+    for (let i = 0; i < 300 && !done(); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(done(), `${what}\n${log}`);
+  };
+  try {
+    await reaches("the program connects", () => slack.connections === 1 && /connected to Slack/.test(log));
+    slack.deliver("hello");
+    await reaches("the first answer is posted", () => slack.posts.length === 1);
+    slack.socket?.destroy();
+    slack.history.unshift({ type: "message", user: "U1", team: "T1", text: "sent while down", ts: slackTs() });
+    await reaches("the second answer is posted", () => slack.posts.length === 2);
+    assert.equal(slack.connections, 2);
+    assert.deepEqual(slack.posts, ["Heard: hello.", "Heard: sent while down."]);
+    assert.deepEqual(said(), ["hello", "sent while down"]);
+  } finally {
+    program.kill("SIGKILL");
+    await slack.close();
+    t.diagnostic(`the program's log:\n${log}`);
+  }
 });
