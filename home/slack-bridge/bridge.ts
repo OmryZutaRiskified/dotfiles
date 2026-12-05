@@ -3,7 +3,12 @@
 // Slack over Socket Mode (an outbound WebSocket, so no open port) and Infinitary
 // through the `infinitary-axi` command. Run by the launchd agent in home.nix.
 // Node 24+, no packages; runs the .ts directly through Node's type stripping.
-import { execFile, execFileSync } from "node:child_process";
+//
+// Two rules shape it. Every message the captain sends is answered: what the
+// socket missed (a sleeping Mac, a dropped connection) is read back from the
+// direct message's history after each reconnect and every ten minutes. And the
+// captain gets one short line at a time: anything else waits until they reply.
+import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -52,12 +57,17 @@ export type Choice = { id: string; label: string };
 
 const LINE_CHARS = 160;
 
+/** The app confirms an allowed secret on the computer itself; pressed from Slack, that step is easy to miss. */
+const confirmedOnMac = (choice: Choice) => /^allow-/.test(choice.id);
+
 /** One sentence per card: the task key, then what it needs, then a decision's choices as numbered short labels. */
 export function cardText(card: { title: string; from?: string }, choices: Choice[] = []): string {
   const from = (card.from ?? "").replace(/\*/g, "").trim() || "Card";
   let need = card.title.replace(/\s+/g, " ").trim();
   if (need.length > LINE_CHARS) need = `${need.slice(0, LINE_CHARS - 1).trimEnd()}...`;
-  const lines = choices.map((c, i) => `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}`);
+  const lines = choices.map(
+    (c, i) => `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}${confirmedOnMac(c) ? " (confirm on your Mac)" : ""}`,
+  );
   return [`*${from}*: ${need}`, ...lines].join("\n");
 }
 
@@ -66,6 +76,43 @@ export function choiceOf(reply: string, choices: Choice[]): Choice | undefined {
   const word = reply.trim().replace(/[.!]+$/, "").toLowerCase();
   if (/^\d+$/.test(word)) return choices[Number(word) - 1];
   return choices.find((c) => c.label.trim().toLowerCase() === word || c.id.toLowerCase() === word);
+}
+
+/** Slack's escapes and link wrappers undone, so the first mate reads what the captain typed. */
+export function plain(text: string): string {
+  return text
+    .replace(/<(https?:[^>|]+)(?:\|[^>]*)?>/g, "$1")
+    .replace(/<mailto:([^>|]+)(?:\|[^>]*)?>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+const SENTENCE_CHARS = 300;
+
+/** Splits words into short sentences. One holding a link is never cut, so the link still opens. */
+export function sentencesOf(words: string): string[] {
+  const out: string[] = [];
+  for (const line of words.split(/\n+/)) {
+    // A digit before the full stop is a list number or a figure, not a sentence's end.
+    for (const part of line.split(/(?<=[^\s\d][.!?])\s+/)) {
+      let sentence = part.replace(/\s+/g, " ").replace(/\*\*/g, "*").trim();
+      if (!sentence) continue;
+      if (sentence.length > SENTENCE_CHARS && !/https?:\/\//.test(sentence))
+        sentence = `${sentence.slice(0, SENTENCE_CHARS - 3).trimEnd()}...`;
+      out.push(sentence);
+    }
+  }
+  return out;
+}
+
+/** A bare go-ahead asks for the next waiting line; it is not words for the first mate. */
+export function isGoAhead(text: string): boolean {
+  return /^(ok|okay|k|kk|next|more|go on|continue|:\+1:(:skin-tone-\d:)?|\u{1F44D})[.!]*$/iu.test(text.trim());
+}
+
+function waitingNote(count: number): string {
+  return count > 0 ? `\n_${count} more waiting - reply ok for the next._` : "";
 }
 
 type SlackEvent = {
@@ -113,19 +160,59 @@ export function findKey(value: unknown, key: string): unknown {
 // ---- state ----
 
 export type CardEntry = { ts: string; hash: string; threadLines: number; closed?: boolean; choices?: Choice[] };
+
+/** A captain message still owed an answer. */
+export type Heard = {
+  ts: string;
+  text: string;
+  /** Set for words typed in a card's thread. */
+  card?: string;
+  thread?: string;
+  /** When the words were handed to the first mate, in ms; unset until they were. */
+  said?: number;
+  /** The conversation round that holds these words, once seen. */
+  round?: string;
+  /** The captain was told this one is still being worked on, or kept by a paused first mate. */
+  nudged?: boolean;
+};
+
+/** A line held until the captain's next reply: a card, a card author's thread line, or the rest of an answer. */
+export type Held = { card: string; line?: string } | { text: string };
+
 export type State = {
   cards: Record<string, CardEntry>;
   cursor?: string;
-  lastHandled?: string;
   channel?: string;
+  /** The newest captain message taken in; the sweep reads Slack from a little before it. */
+  heard?: string;
+  /** Slack is never read back past this: what came before was handled, or predates the bridge. */
+  floor?: string;
+  /** Recently taken-in messages, so one delivered twice is passed on once. */
+  taken: string[];
+  inbox: Heard[];
+  outbox: Held[];
+  /** The bridge sent the last line, or owes an answer: nothing unasked goes out until the captain replies. */
+  waiting?: boolean;
 };
 
 export function loadState(file: string): State {
+  let saved: Partial<State> & { lastHandled?: string } = {};
   try {
-    return JSON.parse(readFileSync(file, "utf8")) as State;
+    saved = JSON.parse(readFileSync(file, "utf8"));
   } catch {
-    return { cards: {} };
+    // No state yet, or an unreadable one: start empty.
   }
+  const { lastHandled, ...rest } = saved;
+  // A file from before the sweep names only its last handled message: nothing older is read again.
+  const heard = rest.heard ?? lastHandled;
+  return {
+    cards: {},
+    taken: [],
+    inbox: [],
+    outbox: [],
+    ...rest,
+    ...(heard ? { heard, floor: rest.floor ?? heard } : {}),
+  };
 }
 
 export function saveState(file: string, state: State): void {
@@ -140,10 +227,16 @@ export function saveState(file: string, state: State): void {
 
 export type Axi = (args: string[]) => Promise<unknown>;
 
+// Longer than the command's own longest wait (50 s), so only a hung call is cut: across a sleep one hangs for many minutes.
+const AXI_TIMEOUT_MS = 75_000;
+
+/** Runs the command. Words after `--` are never read as flags, so `--json` goes before it. */
 export function axiOf(command: string): Axi {
   return async (args) => {
+    const at = args.indexOf("--");
+    const full = at < 0 ? [...args, "--json"] : [...args.slice(0, at), "--json", ...args.slice(at)];
     try {
-      const { stdout } = await run(command, [...args, "--json"], { maxBuffer: 16 * 1024 * 1024 });
+      const { stdout } = await run(command, full, { maxBuffer: 16 * 1024 * 1024, timeout: AXI_TIMEOUT_MS });
       return stdout.trim() ? JSON.parse(stdout) : {};
     } catch (error) {
       const e = error as { stdout?: string; stderr?: string; message: string };
@@ -156,6 +249,9 @@ export function axiOf(command: string): Axi {
 
 export type Web = (method: string, body: Record<string, unknown>) => Promise<Record<string, any>>;
 
+// A call to Slack that never returns would hold every later line behind it.
+const SLACK_TIMEOUT_MS = 30_000;
+
 export function webOf(token: string, base: string): Web {
   return async (method, body) => {
     for (let attempt = 0; ; attempt++) {
@@ -163,6 +259,7 @@ export function webOf(token: string, base: string): Web {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
       });
       if (res.status === 429 && attempt < 5) {
         await sleep((Number(res.headers.get("retry-after")) || 1) * 1000);
@@ -185,17 +282,37 @@ export type Options = {
   axi: Axi;
   stateFile: string;
   log: (line: string) => void;
-  /** Milliseconds between checks for the first mate's reply after the first minute. */
+  /** Milliseconds between looks for the first mate's answers. */
   replyPollMs?: number;
-  /** Longest wait for a reply before telling the captain it is still working. */
+  /** A message unanswered this long gets one line saying the first mate is still working. */
+  nudgeMs?: number;
+  /** Longest wait for an answer before telling the captain none came. */
   replyGiveUpMs?: number;
+  /** Told whether a fresh message waits on the first mate: a sleeping computer cannot answer it. */
+  awake?: (owed: boolean) => void;
 };
+
+type CardRow = { id: string; title: string; from?: string };
+type Reply = { text: string; words?: string; eligibility?: string };
+type Round = { id: string; at: number; kind: string; you?: string; reply?: Reply | null };
+
+// How far before the newest taken-in message the sweep reads, to find one the socket skipped.
+const SWEEP_OVERLAP_S = 30 * 60;
+// A missed message this old was not merely in flight: the connection had stopped delivering.
+const STALE_AFTER_S = 60;
+// The app's clock stamps a round a moment before or after the bridge's own note of sending.
+const CLOCK_SLACK_MS = 5000;
+const KEEP_TRYING_MS = 24 * 60 * 60 * 1000;
+const GIVE_UP_MS = 30 * 60 * 1000;
+const CARD_CLOSED = "That card is closed. Send your words as a new message instead.";
 
 export class Bridge {
   state: State;
-  private seen = new Set<string>();
   private chain: Promise<void> = Promise.resolve();
-  private dropped = 0;
+  private collecting = false;
+  private toldUnreachable = false;
+  private stale = false;
+  private started = Date.now();
 
   private o: Options;
 
@@ -208,158 +325,394 @@ export class Bridge {
     saveState(this.o.stateFile, this.state);
   }
 
-  /** Runs jobs one at a time so words reach the first mate in the order they were sent. */
+  /** Runs short jobs one at a time, so words reach the first mate in order and two lines never race out. */
   private queue(job: () => Promise<void>) {
     this.chain = this.chain.then(job).catch((e) => this.o.log(`error: ${redact(String(e.message ?? e))}`));
     return this.chain;
   }
 
-  /** Called for each Socket Mode events_api payload. */
+  /** Resolves once every taken-in message is answered or given up on. */
+  async idle() {
+    do {
+      await this.chain;
+      if (this.collecting) await sleep(this.o.replyPollMs ?? 2000);
+    } while (this.collecting);
+    await this.chain;
+  }
+
+  /** True once after a sweep found a message a live connection should have delivered. */
+  takeStale(): boolean {
+    const was = this.stale;
+    this.stale = false;
+    return was;
+  }
+
+  /** Called for each Socket Mode events_api payload, and by the sweep. */
   handleEvent(event: SlackEvent, teamId?: string) {
     if (!acceptsEvent(event, teamId, this.o.who)) {
-      this.dropped++;
-      this.o.log(`ignored an event (${this.dropped} so far): type=${event.type} subtype=${event.subtype ?? ""}`);
+      this.o.log(`ignored an event: type=${event.type} subtype=${event.subtype ?? ""}`);
       return Promise.resolve();
     }
-    const id = `${event.channel}:${event.ts}`;
-    if (this.seen.has(id)) return Promise.resolve();
-    this.seen.add(id);
-    if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value as string);
-    // Acknowledged at once, not from the queue: an earlier message may still be waiting on the first mate.
-    const acked = this.acknowledge(event);
-    return this.queue(async () => {
-      await acked;
-      await this.inbound(event);
-    });
+    return this.queue(() => this.take(event));
   }
 
-  private async acknowledge(event: SlackEvent) {
-    try {
-      await this.o.web("chat.postMessage", {
-        channel: event.channel,
-        text: "Got your message.",
-        ...(event.thread_ts ? { thread_ts: event.thread_ts } : {}),
-      });
-    } catch (e) {
-      this.o.log(`acknowledgement failed: ${redact(String((e as Error).message))}`);
+  private async take(event: SlackEvent) {
+    const ts = event.ts as string;
+    const { state } = this;
+    if (state.taken.includes(ts) || (state.floor !== undefined && Number(ts) <= Number(state.floor))) {
+      this.o.log(`already heard ${ts}, or it is older than where the bridge began`);
+      return;
     }
-  }
-
-  private async inbound(event: SlackEvent) {
-    const text = event.text as string;
-    const channel = event.channel as string;
-    this.state.channel = channel;
-    const cardId = event.thread_ts
-      ? Object.entries(this.state.cards).find(([, c]) => c.ts === event.thread_ts)?.[0]
+    state.taken.push(ts);
+    if (state.taken.length > 300) state.taken.shift();
+    if (state.heard === undefined || Number(ts) > Number(state.heard)) state.heard = ts;
+    state.floor ??= ts;
+    state.channel = event.channel as string;
+    const text = plain(event.text as string).trim();
+    const card = event.thread_ts
+      ? Object.entries(state.cards).find(([, c]) => c.ts === event.thread_ts)?.[0]
       : undefined;
-    if (cardId) {
-      if (this.state.cards[cardId]?.closed) {
-        await this.o.web("chat.postMessage", {
-          channel,
-          thread_ts: event.thread_ts,
-          text: "That card is closed. Send your words as a new message instead.",
-        });
-      } else {
-        const entry = this.state.cards[cardId] as CardEntry;
-        const choice = choiceOf(text, entry.choices ?? []);
-        if (choice) {
-          await this.o.axi(["card", "act", cardId, choice.id]);
-          await this.post(channel, `Chose: ${choice.label}`, event.thread_ts);
-        } else {
-          await this.o.axi(["card", "reply", cardId, text]);
-          if (entry.choices?.length)
-            await this.post(channel, "Sent as a reply. To decide, answer with a number or a label from the list.", event.thread_ts);
-        }
-      }
+    this.o.log(`heard ${ts}${card ? " in a card's thread" : ""}`);
+    if (card) {
+      state.inbox.push({ ts, text, card, thread: event.thread_ts });
+    } else if (isGoAhead(text) && state.outbox.length > 0) {
+      // Saved before the line goes out: if it cannot go now, the next try still knows the captain asked.
+      state.waiting = false;
+      this.save();
+      if (!(await this.pump())) await this.send("Nothing is waiting.");
     } else {
-      await this.say(text, channel);
+      // New words end the answer before them: its unsent sentences are stale.
+      state.outbox = state.outbox.filter((held) => !("text" in held));
+      state.inbox.push({ ts, text });
+      state.waiting = true;
     }
-    this.state.lastHandled = event.ts;
+    this.save();
+    await this.work();
+  }
+
+  /** Passes on each taken-in message in order. One the app cannot take right now stays for the next try. */
+  private async work() {
+    const { state } = this;
+    for (const item of [...state.inbox]) {
+      if (item.said !== undefined) continue;
+      try {
+        if (item.card) await this.cardWords(item);
+        else await this.say(item);
+        this.toldUnreachable = false;
+      } catch (e) {
+        const why = redact(String((e as Error).message ?? e));
+        this.o.log(`could not pass on ${item.ts}: ${why}`);
+        const tooOld = Date.now() - Number(item.ts) * 1000 > KEEP_TRYING_MS;
+        if (/No open card/.test(why)) {
+          this.drop(item);
+          await this.send(CARD_CLOSED, item.thread);
+          continue;
+        }
+        if (/VALIDATION_ERROR/.test(why) || tooOld) {
+          this.drop(item);
+          await this.send("I could not pass that message on.", item.thread);
+          continue;
+        }
+        if (!this.toldUnreachable) {
+          this.toldUnreachable = true;
+          await this.send("I cannot reach your first mate right now. I will pass your message on when I can.", item.thread);
+        }
+        // Later messages wait behind this one, so the first mate reads them in order.
+        break;
+      }
+    }
+    this.save();
+    try {
+      await this.pump();
+    } finally {
+      this.collectSoon();
+    }
+  }
+
+  private drop(item: Heard) {
+    this.state.inbox = this.state.inbox.filter((one) => one !== item);
     this.save();
   }
 
-  private async say(text: string, channel: string) {
-    const first = (await this.o.axi(["say", text, "--wait", "--for", "50"])) as Record<string, unknown>;
-    let reply = typeof first.reply === "string" && !first.reply.startsWith("none yet") ? first.reply : undefined;
-    const deadline = Date.now() + (this.o.replyGiveUpMs ?? 30 * 60 * 1000);
-    while (reply === undefined && Date.now() < deadline) {
-      await sleep(this.o.replyPollMs ?? 5000);
-      const answer = await this.o.axi(["api", "inf:conversation:last-turn"]);
-      const turn = findKey(answer, "you");
-      const last = findKey(answer, "reply") as { text?: string; words?: string } | null | undefined;
-      if (typeof turn === "string" && turn.trim() === text.trim() && last) reply = last.words ?? last.text;
+  private async say(item: Heard) {
+    item.said = Date.now();
+    this.save();
+    try {
+      await this.o.axi(["say", "--", item.text]);
+    } catch (e) {
+      // The command can fail after the app took the words; only their round in the conversation proves it did.
+      const round = await this.rounds().then((rounds) => this.roundOf(item, rounds), () => undefined);
+      if (!round) {
+        delete item.said;
+        throw e;
+      }
     }
-    await this.post(channel, reply ?? "Still working on this; no reply yet. Ask again in a bit.");
+    this.o.log(`passed ${item.ts} to the first mate`);
+  }
+
+  private async cardWords(item: Heard) {
+    const id = item.card as string;
+    const entry = this.state.cards[id];
+    if (!entry || entry.closed) {
+      await this.send(CARD_CLOSED, item.thread);
+      this.drop(item);
+      return;
+    }
+    const choice = choiceOf(item.text, entry.choices ?? []);
+    if (choice) {
+      await this.o.axi(["card", "act", id, choice.id]);
+      this.drop(item);
+      this.o.log(`pressed a choice for ${item.ts}`);
+      const chose = `Chose: ${choice.label}${confirmedOnMac(choice) ? ". Now confirm it on your Mac with Touch ID or your password." : ""}`;
+      if (this.state.outbox.length === 0) {
+        await this.send(chose, item.thread);
+        return;
+      }
+      // The next waiting line is this reply's one answer, so the choice is confirmed on the card's own line.
+      await this.edit(entry.ts, `${entry.hash}\n_${chose}_`);
+      this.state.waiting = false;
+    } else if (isGoAhead(item.text) && this.state.outbox.length > 0) {
+      this.drop(item);
+      this.state.waiting = false;
+    } else {
+      await this.o.axi(["card", "reply", id, "--", item.text]);
+      this.drop(item);
+      this.o.log(`passed ${item.ts} to its card`);
+      if (entry.choices?.length)
+        await this.send("Sent as a reply. To decide, answer with a number or a label from the list.", item.thread);
+      else this.state.waiting = false;
+    }
+  }
+
+  private async rounds(): Promise<Round[]> {
+    const answer = await this.o.axi(["api", "inf:conversation:thread", '{"limit":50}']);
+    const rounds = findKey(answer, "rounds");
+    return Array.isArray(rounds) ? (rounds as Round[]) : [];
+  }
+
+  /** The conversation round holding this message's words, claimed so no other message takes its answer. */
+  private roundOf(item: Heard, rounds: Round[]): Round | undefined {
+    if (item.round) return rounds.find((r) => r.id === item.round);
+    const claimed = new Set(this.state.inbox.map((one) => one.round));
+    // Rounds come newest first; the oldest match is taken, so two messages with the same words keep their order.
+    const found = [...rounds].reverse().find(
+      (r) =>
+        r.kind === "message" &&
+        r.you?.trim() === item.text &&
+        r.at >= (item.said as number) - CLOCK_SLACK_MS &&
+        !claimed.has(r.id),
+    );
+    if (found) item.round = found.id;
+    return found;
+  }
+
+  /** Looks for the first mate's answers while any message waits on one. */
+  private collectSoon() {
+    if (this.collecting || !this.state.inbox.some((item) => item.said !== undefined)) return;
+    this.collecting = true;
+    void (async () => {
+      try {
+        while (this.state.inbox.some((item) => item.said !== undefined)) {
+          this.o.awake?.(this.waited() < GIVE_UP_MS);
+          await sleep(this.pollMs());
+          await this.queue(() => this.collect());
+        }
+      } finally {
+        this.collecting = false;
+        this.o.awake?.(false);
+      }
+    })();
+  }
+
+  /** How long ago the newest waiting message was handed to the first mate, in ms. */
+  private waited(): number {
+    const said = this.state.inbox.flatMap((item) => (item.said === undefined ? [] : [item.said]));
+    return Date.now() - Math.max(...said);
+  }
+
+  /** Looks often while an answer is fresh, and seldom while a paused first mate keeps a message for hours. */
+  private pollMs(): number {
+    const base = this.o.replyPollMs ?? 2000;
+    const age = this.waited();
+    return age < 2 * 60_000 ? base : age < GIVE_UP_MS ? base * 5 : base * 30;
+  }
+
+  private async collect() {
+    const waiting = this.state.inbox.filter((item) => item.said !== undefined);
+    if (waiting.length === 0) return;
+    const rounds = await this.rounds();
+    // A receipt from a paused first mate is not its answer: that comes when it is back.
+    const kept = (reply?: Reply | null) => reply?.eligibility === "queued";
+    // The app keeps a turn's reply beside the newest message it read, so that reply also answers the older ones.
+    const answered = rounds.findIndex((r) => r.reply && !kept(r.reply));
+    for (const item of waiting) {
+      const round = this.roundOf(item, rounds);
+      const reply = round?.reply;
+      const age = Date.now() - (item.said as number);
+      if (reply && !kept(reply)) {
+        // A plain okay is a fine answer.
+        await this.answer(sentencesOf(reply.words ?? reply.text), "Okay.");
+        this.drop(item);
+        this.o.log(`answered ${item.ts} after ${Math.round(age / 1000)} s`);
+      } else if (round && answered >= 0 && rounds.indexOf(round) > answered) {
+        this.drop(item);
+        this.o.log(`answered ${item.ts} by the reply to a later message`);
+      } else if (age > (kept(reply) ? KEEP_TRYING_MS : (this.o.replyGiveUpMs ?? GIVE_UP_MS))) {
+        // One line for a burst nobody answered, not one per message.
+        if (this.state.inbox.filter((one) => one.said !== undefined).length === 1)
+          await this.send("Your first mate has not answered that yet. Ask again in a bit.");
+        this.drop(item);
+        this.o.log(`gave up on ${item.ts}`);
+      } else if (!waiting.some((one) => one.nudged) && (reply || age > (this.o.nudgeMs ?? 45 * 1000))) {
+        // One sign of life for a burst, not one per message.
+        await this.answer(reply ? sentencesOf(reply.text) : [], "Working on it.");
+        item.nudged = true;
+      }
+    }
+    this.save();
+  }
+
+  /**
+   * Sends the first sentence and holds the rest for the captain's replies; the unsent rest of an earlier
+   * answer is stale. Nothing is recorded before Slack took the line, so a failed send is tried again.
+   */
+  private async answer(sentences: string[], otherwise: string) {
+    const [first = otherwise, ...rest] = sentences;
+    const held = [...rest.map((text) => ({ text })), ...this.state.outbox.filter((one) => !("text" in one))];
+    await this.send(first, undefined, held.length);
+    this.state.outbox = held;
+  }
+
+  /** Posts one line; everything else then waits for the captain's reply. */
+  private async send(words: string, threadTs?: string, stillWaiting = this.state.outbox.length) {
+    const channel = this.state.channel ?? (await this.openChannel());
+    const sent = await this.post(channel, `${words}${waitingNote(stillWaiting)}`, threadTs);
+    this.state.waiting = true;
+    this.save();
+    return sent;
+  }
+
+  /**
+   * Sends the next waiting line, unless the captain already holds an unanswered one.
+   * A waiting line whose card has closed is dropped, never posted. True when a line went out.
+   */
+  private async pump(): Promise<boolean> {
+    const { state } = this;
+    if (state.waiting) return false;
+    let open: CardRow[] | undefined;
+    while (state.outbox.length > 0) {
+      const held = state.outbox[0] as Held;
+      const left = state.outbox.length - 1;
+      let sent = false;
+      if ("text" in held) {
+        await this.send(held.text, undefined, left);
+        sent = true;
+      } else {
+        open ??= await this.openCards();
+        const row = open.find((one) => one.id === held.card);
+        const entry = state.cards[held.card];
+        if (!row) this.o.log("dropped a waiting line: its card closed");
+        else if (held.line !== undefined && entry && !entry.closed) {
+          await this.send(held.line, entry.ts, left);
+          sent = true;
+        } else if (held.line === undefined && !entry) {
+          await this.postCard(row, left);
+          sent = true;
+        }
+      }
+      state.outbox.shift();
+      this.save();
+      if (sent) {
+        this.o.log(`sent a waiting line, ${left} left`);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async openCards(): Promise<CardRow[]> {
+    return ((await this.o.axi(["card", "list"])) as { cards?: CardRow[] }).cards ?? [];
+  }
+
+  private async choicesOf(id: string): Promise<Choice[]> {
+    const shown = (await this.o.axi(["card", "show", id])) as { actions?: Choice[] };
+    return (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label }));
+  }
+
+  private async threadOf(id: string): Promise<{ who: string; text: string }[]> {
+    return ((await this.o.axi(["card", "thread", id])) as { replies?: { who: string; text: string }[] }).replies ?? [];
+  }
+
+  private async postCard(row: CardRow, stillWaiting: number) {
+    const choices = await this.choicesOf(row.id);
+    // Lines already in the card's thread are part of what the card says now; only later ones follow it to Slack.
+    const threadLines = (await this.threadOf(row.id)).length;
+    const text = cardText(row, choices);
+    const sent = await this.send(text, undefined, stillWaiting);
+    this.state.cards[row.id] = { ts: sent.ts, hash: text, threadLines, choices };
+    this.save();
+  }
+
+  private blocks(words: string) {
+    return blocksOf(words).map((text) => ({ type: "section", text: { type: "mrkdwn", text } }));
   }
 
   private async post(channel: string, words: string, threadTs?: string) {
-    const parts = blocksOf(words);
     return this.o.web("chat.postMessage", {
       channel,
       text: words.slice(0, 3000),
       ...(threadTs ? { thread_ts: threadTs } : {}),
-      blocks: parts.map((text) => ({ type: "section", text: { type: "mrkdwn", text } })),
+      blocks: this.blocks(words),
     });
   }
 
-  /** Posts each open card once, edits revised or ended ones, and carries the author's thread lines. */
+  /** Rewrites a line already in Slack, which tells the captain nothing new and so needs no reply. */
+  private async edit(ts: string, words: string) {
+    const channel = this.state.channel ?? (await this.openChannel());
+    await this.o.web("chat.update", { channel, ts, text: words.slice(0, 3000), blocks: this.blocks(words) });
+  }
+
+  /** Holds each new card and thread line for its turn, rewrites revised cards in place and marks ended ones. */
   syncCards() {
     return this.queue(() => this.syncNow());
   }
 
   private async syncNow() {
-    const channel = this.state.channel ?? (await this.openChannel());
-    const listed = (await this.o.axi(["card", "list"])) as { cards?: { id: string; title: string; from?: string }[] };
-    const rows = listed.cards ?? [];
+    const { state } = this;
+    const rows = await this.openCards();
     const open = new Set(rows.map((c) => c.id));
     for (const row of rows) {
-      const id = row.id;
-      const shown = (await this.o.axi(["card", "show", id])) as { actions?: Choice[] };
-      const choices = (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label }));
-      const text = cardText(row, choices);
-      const hash = text;
-      const known = this.state.cards[id];
+      const known = state.cards[row.id];
       if (!known) {
-        const sent = await this.post(channel, text);
-        this.state.cards[id] = { ts: sent.ts, hash, threadLines: 0, choices };
-        this.save();
-      } else if (known.hash !== hash) {
-        await this.o.web("chat.update", {
-          channel,
-          ts: known.ts,
-          text: text.slice(0, 3000),
-          blocks: blocksOf(text).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
-        });
-        known.hash = hash;
-        known.choices = choices;
-        this.save();
+        if (!state.outbox.some((held) => "card" in held && held.card === row.id && held.line === undefined))
+          state.outbox.push({ card: row.id });
+        continue;
       }
-      await this.threadLines(id, channel);
+      const choices = await this.choicesOf(row.id);
+      const text = cardText(row, choices);
+      if (known.hash !== text) {
+        await this.edit(known.ts, text);
+        known.hash = text;
+        known.choices = choices;
+      }
+      const lines = await this.threadOf(row.id);
+      for (const line of lines.slice(known.threadLines)) {
+        if (line.who !== "captain") state.outbox.push({ card: row.id, line: line.text });
+        known.threadLines++;
+      }
+      this.save();
     }
-    for (const [id, entry] of Object.entries(this.state.cards)) {
+    for (const [id, entry] of Object.entries(state.cards)) {
       if (open.has(id) || entry.closed) continue;
-      const text = `${entry.hash}\n\n_This card is closed._`;
-      await this.o.web("chat.update", {
-        channel,
-        ts: entry.ts,
-        text: text.slice(0, 3000),
-        blocks: blocksOf(text).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
-      });
+      await this.edit(entry.ts, `${entry.hash}\n\n_This card is closed._`);
       entry.closed = true;
       this.save();
     }
-  }
-
-  private async threadLines(id: string, channel: string) {
-    const entry = this.state.cards[id];
-    if (!entry) return;
-    const thread = (await this.o.axi(["card", "thread", id])) as { replies?: { who: string; text: string }[] };
-    const lines = thread.replies ?? [];
-    for (const line of lines.slice(entry.threadLines)) {
-      if (line.who !== "captain") await this.post(channel, line.text, entry.ts);
-      entry.threadLines++;
-      this.save();
-    }
+    const before = state.outbox.length;
+    state.outbox = state.outbox.filter((held) => !("card" in held) || open.has(held.card));
+    if (state.outbox.length < before) this.o.log(`dropped ${before - state.outbox.length} waiting lines: their cards closed`);
+    this.save();
+    await this.pump();
   }
 
   private async openChannel(): Promise<string> {
@@ -369,19 +722,46 @@ export class Bridge {
     return this.state.channel;
   }
 
-  /** Sends what arrived in the direct message while the bridge was down, once. */
-  async catchUp() {
-    const channel = this.state.channel ?? (await this.openChannel());
-    if (!this.state.lastHandled) return;
-    const history = await this.o.web("conversations.history", {
-      channel,
-      oldest: this.state.lastHandled,
-      limit: 100,
-    });
-    const missed = ((history.messages ?? []) as SlackEvent[]).reverse();
-    for (const message of missed) {
-      await this.handleEvent({ ...message, type: "message", channel_type: "im", channel }, this.o.who.teamId);
+  /**
+   * Reads back what the captain sent that the connection did not deliver: after a start, after each
+   * reconnect and every ten minutes. Slack redelivers a missed event for only about five minutes.
+   * After a new connection, finding what the old one missed is expected and asks for no other.
+   */
+  sweep(afterConnect = false) {
+    return this.queue(() => this.sweepNow(afterConnect));
+  }
+
+  private async sweepNow(afterConnect: boolean) {
+    const { state } = this;
+    const channel = state.channel ?? (await this.openChannel());
+    if (state.heard === undefined) {
+      // First run: listen from when the bridge started, never replay the direct message's past.
+      state.heard = state.floor = (this.started / 1000).toFixed(6);
+      this.save();
     }
+    const oldest = Math.max(Number(state.heard) - SWEEP_OVERLAP_S, Number(state.floor ?? 0)).toFixed(6);
+    const found = [...(((await this.o.web("conversations.history", { channel, oldest, limit: 200 })).messages ?? []) as SlackEvent[])];
+    for (const entry of Object.values(state.cards)) {
+      if (entry.closed) continue;
+      const thread = await this.o.web("conversations.replies", { channel, ts: entry.ts, oldest, limit: 200 });
+      found.push(...((thread.messages ?? []) as SlackEvent[]).filter((m) => m.ts !== entry.ts));
+    }
+    const missed = found
+      .map((m) => ({ ...m, type: "message", channel_type: "im", channel }))
+      .filter((m) => acceptsEvent(m, this.o.who.teamId, this.o.who) && !state.taken.includes(m.ts as string))
+      .filter((m) => Number(m.ts) > Number(state.floor ?? 0))
+      .sort((a, b) => Number(a.ts) - Number(b.ts));
+    if (missed.length > 0) {
+      this.o.log(`sweep found ${missed.length} missed`);
+      if (!afterConnect && missed.some((m) => Date.now() / 1000 - Number(m.ts) > STALE_AFTER_S)) this.stale = true;
+    }
+    for (const message of missed) await this.take(message);
+    await this.work();
+  }
+
+  /** Tries again what the app could not take earlier. */
+  retry() {
+    return this.queue(() => this.work());
   }
 
   /** Watches the first mate's cards until stopped. */
@@ -411,17 +791,30 @@ export type SocketOptions = {
   appToken: string;
   base: string;
   onEvent: (event: SlackEvent, teamId?: string) => void;
+  /** Called after each connection opens: whatever was sent while there was none is read back then. */
+  onConnect?: () => void;
+  /** True when the connection has stopped delivering and must be replaced. */
+  stale?: () => boolean;
   log: (line: string) => void;
   stopped: () => boolean;
+  now?: () => number;
 };
 
-/** Keeps one Socket Mode connection alive, opening the next before a planned refresh closes the old. */
+// The loop looks every second; a gap this long means the computer slept, and the old connection died with it.
+const SLEPT_MS = 15_000;
+
+/**
+ * Keeps one Socket Mode connection alive, opening the next before a planned refresh closes the old.
+ * A connection that outlived a sleep or stopped delivering is replaced at once, not when its close is noticed.
+ */
 export async function socketLoop(o: SocketOptions) {
+  const now = o.now ?? Date.now;
   let current: WebSocket | undefined;
   const open = async () => {
     const res = await fetch(`${o.base}/apps.connections.open`, {
       method: "POST",
       headers: { authorization: `Bearer ${o.appToken}` },
+      signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
     });
     const json = (await res.json()) as { ok: boolean; url?: string; error?: string };
     if (!json.ok || !json.url) throw new Error(`apps.connections.open: ${json.error ?? res.status}`);
@@ -442,6 +835,7 @@ export async function socketLoop(o: SocketOptions) {
             current = next;
             old?.close();
             o.log("connection refreshed");
+            o.onConnect?.();
           }, (e) => o.log(`refresh failed: ${redact(String(e.message))}`));
         }
       };
@@ -454,20 +848,32 @@ export async function socketLoop(o: SocketOptions) {
       };
     });
   };
+  let looked = now();
   for (let backoff = 1000; !o.stopped(); ) {
     if (!current) {
       try {
         current = await open();
         o.log("connected to Slack");
         backoff = 1000;
+        o.onConnect?.();
       } catch (e) {
         o.log(`connect failed: ${redact(String((e as Error).message))}`);
         await sleep(backoff);
         backoff = Math.min(backoff * 2, 60000);
+        looked = now();
         continue;
       }
     }
     await sleep(1000);
+    const gap = now() - looked;
+    looked = now();
+    const why = gap > SLEPT_MS ? `woke after ${Math.round(gap / 1000)} s` : o.stale?.() ? "the connection stopped delivering" : "";
+    if (why && current) {
+      o.log(`${why}; reconnecting`);
+      const old = current;
+      current = undefined;
+      old.close();
+    }
   }
   current?.close();
 }
@@ -482,6 +888,28 @@ function keychain(account: string): string {
   ).trim();
 }
 
+/**
+ * Holds the computer awake with caffeinate for as long as asked. `-s` keeps a plugged-in Mac from sleeping,
+ * also from going back to sleep out of the short wakes it takes while asleep; `-i` covers idle sleep on battery.
+ * caffeinate watches the bridge's own process, so it never outlives it.
+ */
+function awakeBy(flags: string, log: (line: string) => void) {
+  let child: ChildProcess | undefined;
+  return (on: boolean) => {
+    if (on && !child) {
+      const started = spawn("/usr/bin/caffeinate", [flags, "-w", String(process.pid)], { stdio: "ignore" });
+      started.on("error", (e) => log(`could not hold the computer awake: ${e.message}`));
+      started.on("exit", () => {
+        if (child === started) child = undefined;
+      });
+      child = started;
+    } else if (!on && child) {
+      child.kill();
+      child = undefined;
+    }
+  };
+}
+
 export async function main() {
   const home = process.env.SLACK_BRIDGE_HOME ?? join(homedir(), "Library/Application Support/infinitary-slack-bridge");
   const configFile = join(home, "config.json");
@@ -489,24 +917,51 @@ export async function main() {
     console.error(`Missing ${configFile}; see home/slack-bridge/README.md`);
     process.exit(78);
   }
-  const who = JSON.parse(readFileSync(configFile, "utf8")) as Who;
+  const who = JSON.parse(readFileSync(configFile, "utf8")) as Who & { stayAwake?: boolean };
   const base = process.env.SLACK_API_BASE ?? "https://slack.com/api";
   const botToken = process.env.SLACK_BRIDGE_BOT_TOKEN ?? keychain("bot-token");
   const appToken = process.env.SLACK_BRIDGE_APP_TOKEN ?? keychain("app-token");
   const log = (line: string) => console.log(`${new Date().toISOString()} ${redact(line)}`);
+  // A sleeping Mac hears nothing until it next wakes. Staying awake while plugged in is the captain's to choose.
+  if (who.stayAwake) {
+    awakeBy("-s", log)(true);
+    log("staying awake while plugged in");
+  }
   const bridge = new Bridge({
     who,
     web: webOf(botToken, base),
     axi: axiOf(process.env.INFINITARY_AXI ?? "infinitary-axi"),
     stateFile: join(home, "state.json"),
     log,
+    awake: awakeBy("-is", log),
   });
   let stop = false;
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => (stop = true));
   const stopped = () => stop;
-  const sockets = socketLoop({ appToken, base, onEvent: (e, t) => void bridge.handleEvent(e, t), log, stopped });
-  await bridge.catchUp().catch((e) => log(`catch-up failed: ${redact(String(e.message))}`));
-  await Promise.all([sockets, bridge.watchCards(stopped)]);
+  const sockets = socketLoop({
+    appToken,
+    base,
+    onEvent: (e, t) => void bridge.handleEvent(e, t),
+    onConnect: () => void bridge.sweep(true),
+    stale: () => bridge.takeStale(),
+    log,
+    stopped,
+  });
+  await Promise.all([sockets, bridge.watchCards(stopped), upkeep(bridge, stopped)]);
+}
+
+const RETRY_MS = 30_000;
+const SWEEP_MS = 10 * 60 * 1000;
+
+/** Every half minute tries again what the app could not take; every ten minutes reads Slack back for missed messages. */
+async function upkeep(bridge: Bridge, stopped: () => boolean) {
+  for (let swept = Date.now(); !stopped(); ) {
+    await sleep(RETRY_MS);
+    if (Date.now() - swept >= SWEEP_MS) {
+      swept = Date.now();
+      await bridge.sweep();
+    } else await bridge.retry();
+  }
 }
 
 // launchd starts this through the ~/.dotfiles symlink; import.meta.url is the resolved path, so compare resolved paths.
