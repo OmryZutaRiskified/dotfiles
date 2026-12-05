@@ -37,15 +37,21 @@ afterEach(() => {
 
 function rig(axi: Axi, extra: Record<string, unknown> = {}) {
   const calls: { method: string; body: any }[] = [];
-  /** What Slack keeps: the direct message's history, and each thread by its first message's time. `refusals` posts fail first. */
-  const slack = { history: [] as object[], threads: {} as Record<string, object[]>, refusals: 0 };
+  /**
+   * What Slack keeps: the direct message's history, and each thread by its first message's time. `refusals` posts
+   * fail first. `unreadable` threads fail with Slack's error for a thread it cannot find.
+   */
+  const slack = { history: [] as object[], threads: {} as Record<string, object[]>, refusals: 0, unreadable: new Set<string>() };
   let n = 0;
   const web: Web = async (method, body) => {
     // As the real wrapper fails when Slack answers with an error.
     if (method === "chat.postMessage" && slack.refusals > 0 && slack.refusals--) throw new Error("slack chat.postMessage: service_unavailable");
     calls.push({ method, body });
     if (method === "conversations.history") return { ok: true, messages: slack.history };
-    if (method === "conversations.replies") return { ok: true, messages: slack.threads[body.ts as string] ?? [] };
+    if (method === "conversations.replies") {
+      if (slack.unreadable.has(body.ts as string)) throw new Error("slack conversations.replies: thread_not_found");
+      return { ok: true, messages: slack.threads[body.ts as string] ?? [] };
+    }
     return { ok: true, ts: `9${++n}.0`, channel: { id: "D1" } };
   };
   const stateFile = (extra.stateFile as string | undefined) ?? join(dir(), "state.json");
@@ -483,6 +489,23 @@ test("words typed in a card's thread while the connection was down reach the car
   assert.deepEqual(mate.asked.filter((a) => a[1] === "reply"), [["card", "reply", "n1", "--", "thanks, noted"]]);
 });
 
+// The goal: every message gets the first mate's answer. One card thread that Slack refuses to read
+// must not stop the read-back of everything else.
+test("a card thread Slack cannot read does not stop the read-back of the direct message", async () => {
+  const mate = board(note);
+  const { bridge, posts, slack } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, ts: slackTs(600) }, "T1");
+  await bridge.idle();
+  await bridge.syncCards();
+  await bridge.handleEvent({ ...dm, text: "ok", ts: slackTs(500) }, "T1");
+  slack.unreadable.add(bridge.state.cards.n1.ts);
+  slack.history = [{ type: "message", user: "U1", team: "T1", text: "sent while down", ts: slackTs(200) }];
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["hello", "sent while down"]);
+  assert.equal(posts().at(-1), "On it.");
+});
+
 test("long words are split into blocks of at most 3,000 characters and cut past the cap", () => {
   const long = ("line of words\n").repeat(1000);
   const blocks = blocksOf(long);
@@ -608,13 +631,17 @@ test("started through a symlink in a folder with a space, the program runs inste
 
 /**
  * A local Slack: the Web API methods the bridge calls and a Socket Mode
- * WebSocket that says hello and delivers events, as Slack's does.
+ * WebSocket that says hello and delivers events, as Slack's does. Like Slack,
+ * it reads a thread's arguments only form-encoded: sent as JSON they are
+ * ignored and the call fails with `invalid_arguments`, as the real service answered.
  */
 async function standInSlack() {
   const slack = {
-    posts: [] as string[],
+    posts: [] as { text: string; ts: string }[],
     /** The captain's messages Slack keeps, newest first. */
     history: [] as { type: string; user: string; team: string; text: string; ts: string }[],
+    /** Each thread by its first message's time: that message, then its replies. */
+    threads: {} as Record<string, { ts: string }[]>,
     socket: undefined as Socket | undefined,
     connections: 0,
     base: "",
@@ -635,16 +662,23 @@ async function standInSlack() {
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       const method = (req.url as string).split("/").pop();
-      const body = raw ? JSON.parse(raw) : {};
+      const json = String(req.headers["content-type"]).startsWith("application/json");
+      const body = !raw ? {} : json ? JSON.parse(raw) : Object.fromEntries(new URLSearchParams(raw));
       let answer: object = { ok: true };
       if (method === "apps.connections.open") answer = { ok: true, url: `${slack.base.replace("http", "ws")}/socket` };
       if (method === "conversations.open") answer = { ok: true, channel: { id: "D1" } };
       if (method === "conversations.history")
         answer = { ok: true, messages: slack.history.filter((m) => Number(m.ts) > Number(body.oldest)) };
-      if (method === "conversations.replies") answer = { ok: true, messages: [] };
+      if (method === "conversations.replies") {
+        const thread = slack.threads[body.ts] ?? [];
+        answer = json
+          ? { ok: false, error: "invalid_arguments" }
+          : { ok: true, messages: thread.filter((m, i) => i === 0 || Number(m.ts) > Number(body.oldest)) };
+      }
       if (method === "chat.postMessage") {
-        slack.posts.push(body.text);
-        answer = { ok: true, ts: slackTs() };
+        const ts = slackTs();
+        slack.posts.push({ text: body.text, ts });
+        answer = { ok: true, ts };
       }
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(answer));
@@ -663,11 +697,13 @@ async function standInSlack() {
   return slack;
 }
 
-/** A command that answers as `infinitary-axi --json` does and keeps the conversation in a file. */
+/** A command that answers as `infinitary-axi --json` does, with one open note card, and keeps the conversation and the card's replies in files. */
 function standInCommand(folder: string) {
   const rounds = join(folder, "rounds.json");
+  const replies = join(folder, "replies.json");
   const script = join(folder, "command.mjs");
   writeFileSync(rounds, "[]");
+  writeFileSync(replies, "[]");
   writeFileSync(script, `
 import { readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2).filter((a) => a !== "--json");
@@ -679,22 +715,31 @@ if (args[0] === "say") {
   writeFileSync(${JSON.stringify(rounds)}, JSON.stringify(rounds));
   out = { sent: "yes", to: "your first mate" };
 } else if (args[0] === "api") out = { channel: args[1], value: { rounds } };
-else if (args[0] === "card") out = { cards: [] };
-else if (args[0] === "watch") await new Promise((r) => setTimeout(r, 1000));
+else if (args[0] === "card" && args[1] === "list") out = { cards: [${JSON.stringify(note)}] };
+else if (args[0] === "card" && args[1] === "show") out = { id: args[2], actions: [] };
+else if (args[0] === "card" && args[1] === "thread") out = { replies: [] };
+else if (args[0] === "card" && args[1] === "reply") {
+  const given = JSON.parse(readFileSync(${JSON.stringify(replies)}, "utf8"));
+  writeFileSync(${JSON.stringify(replies)}, JSON.stringify([...given, [args[2], args.at(-1)]]));
+} else if (args[0] === "watch") await new Promise((r) => setTimeout(r, 1000));
 console.log(JSON.stringify(out));
 `);
   const command = join(folder, "infinitary-axi");
   writeFileSync(command, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`);
   chmodSync(command, 0o755);
-  return { command, said: () => (JSON.parse(readFileSync(rounds, "utf8")) as { you: string }[]).map((r) => r.you).reverse() };
+  return {
+    command,
+    said: () => (JSON.parse(readFileSync(rounds, "utf8")) as { you: string }[]).map((r) => r.you).reverse(),
+    replied: () => JSON.parse(readFileSync(replies, "utf8")) as string[][],
+  };
 }
 
 // The goal, end to end on the program launchd runs: every message the captain sends gets the first mate's
-// answer, one line each, also a message sent while the connection was down.
-test("the running program answers a direct message, and after its connection drops answers the one sent meanwhile", { timeout: 120_000 }, async (t) => {
+// answer, one line each, also what was sent while the connection was down, in the direct message or in a card's thread.
+test("the running program answers a direct message, and after its connection drops finds what was sent meanwhile, also in a card's thread", { timeout: 120_000 }, async (t) => {
   const slack = await standInSlack();
   const home = dir();
-  const { command, said } = standInCommand(home);
+  const { command, said, replied } = standInCommand(home);
   writeFileSync(join(home, "config.json"), JSON.stringify(who));
   const program = spawn(process.execPath, [join(import.meta.dirname, "../home/slack-bridge/bridge.ts")], {
     env: {
@@ -715,14 +760,23 @@ test("the running program answers a direct message, and after its connection dro
   };
   try {
     await reaches("the program connects", () => slack.connections === 1 && /connected to Slack/.test(log));
+    await reaches("the open card is posted", () => slack.posts.length === 1);
     slack.deliver("hello");
-    await reaches("the first answer is posted", () => slack.posts.length === 1);
+    await reaches("the first answer is posted", () => slack.posts.length === 2);
     slack.socket?.destroy();
-    slack.history.unshift({ type: "message", user: "U1", team: "T1", text: "sent while down", ts: slackTs() });
-    await reaches("the second answer is posted", () => slack.posts.length === 2);
+    const card = slack.posts[0] as { text: string; ts: string };
+    // Slack gives every message of a conversation its own time.
+    slack.history.unshift({ type: "message", user: "U1", team: "T1", text: "sent while down", ts: slackTs(0.002) });
+    slack.threads[card.ts] = [
+      { type: "message", bot_id: "B1", text: card.text, ts: card.ts },
+      { type: "message", user: "U1", team: "T1", text: "thanks, noted", ts: slackTs(0.001), thread_ts: card.ts },
+    ] as { ts: string }[];
+    await reaches("the second answer is posted", () => slack.posts.length === 3);
+    await reaches("the thread's words reach the card", () => replied().length === 1);
     assert.equal(slack.connections, 2);
-    assert.deepEqual(slack.posts, ["Heard: hello.", "Heard: sent while down."]);
+    assert.deepEqual(slack.posts.map((post) => post.text), ["*DOTF-13*: Hello world was sent.", "Heard: hello.", "Heard: sent while down."]);
     assert.deepEqual(said(), ["hello", "sent while down"]);
+    assert.deepEqual(replied(), [["n1", "thanks, noted"]]);
   } finally {
     program.kill("SIGKILL");
     await slack.close();
