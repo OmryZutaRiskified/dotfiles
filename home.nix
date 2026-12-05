@@ -16,6 +16,7 @@ in
     jq        # json on the command line
     lazygit
     neovim
+    ffmpeg    # video encoding for the story-video skill
     # cloud / infra
     gh
     awscli2
