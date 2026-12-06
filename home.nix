@@ -17,6 +17,7 @@ in
     lazygit
     neovim
     ffmpeg    # video encoding for the story-video skill
+    (callPackage ./packages/groundcover.nix { })  # groundcover CLI (not in nixpkgs or Homebrew)
     # cloud / infra
     gh
     awscli2
