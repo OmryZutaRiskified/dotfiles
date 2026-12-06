@@ -4,10 +4,13 @@
 // through the `infinitary-axi` command. Run by the launchd agent in home.nix.
 // Node 24+, no packages; runs the .ts directly through Node's type stripping.
 //
-// Two rules shape it. Every message the captain sends is answered: what the
+// Three rules shape it. Every message the captain sends is answered: what the
 // socket missed (a sleeping Mac, a dropped connection) is read back from the
-// direct message's history after each reconnect and every ten minutes. And the
-// captain gets one short line at a time: anything else waits until they reply.
+// direct message's history after each reconnect and every ten minutes. The
+// captain gets one short line at a time: anything else waits in a queue of
+// lines already rendered, and "next" posts the top one straight from memory,
+// with no command call and no first mate in between. And a word the first mate
+// must answer gets an instant "Sent": the answer joins the queue when it lands.
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -112,7 +115,7 @@ export function isGoAhead(text: string): boolean {
 }
 
 function waitingNote(count: number): string {
-  return count > 0 ? `\n_${count} more waiting - reply ok for the next._` : "";
+  return count > 0 ? `\n_${count} more waiting - reply next._` : "";
 }
 
 type SlackEvent = {
@@ -176,14 +179,39 @@ export type Heard = {
   nudged?: boolean;
   /** The card's text when the captain typed a choice: a changed card is never pressed with words meant for the old one. */
   hash?: string;
+  /** The "Sent" line Slack holds for these words, rewritten as the answer comes. */
+  sentTs?: string;
   /** The captain was told this message is stalled. */
   alarmed?: boolean;
   /** Why the app last did not take it. */
   why?: string;
 };
 
-/** A line held until the captain's next reply: a card, a card author's thread line, or the rest of an answer. */
-export type Held = { card: string; line?: string } | { text: string };
+/**
+ * A line ready to post, held until the captain says next. A decision is a card with choices; an update is a note
+ * or a card author's thread line; an answer is a sentence of the first mate's. `card` names the card it belongs to:
+ * a line with `thread` goes in that card's thread, any other posts the card itself.
+ */
+export type Line = {
+  kind: "answer" | "decision" | "update";
+  text: string;
+  card?: string;
+  thread?: boolean;
+  choices?: Choice[];
+  /** How many lines the card's thread held when the line was rendered: later ones follow the card to Slack. */
+  threadLines?: number;
+};
+
+/** What "next" brings first: answers to the captain, then decisions, then updates; the oldest first within each. */
+const RANK: Record<Line["kind"], number> = { answer: 0, decision: 1, update: 2 };
+
+/** Lines saved before they were rendered: a bare card is dropped, and the next card read renders it again. */
+function lineOf(saved: any): Line | undefined {
+  if (saved && typeof saved.kind === "string") return saved as Line;
+  if (saved && typeof saved.text === "string") return { kind: "answer", text: saved.text };
+  if (saved && typeof saved.line === "string" && saved.card) return { kind: "update", card: saved.card, thread: true, text: saved.line };
+  return undefined;
+}
 
 export type State = {
   cards: Record<string, CardEntry>;
@@ -196,7 +224,7 @@ export type State = {
   /** Recently taken-in messages, so one delivered twice is passed on once. */
   taken: string[];
   inbox: Heard[];
-  outbox: Held[];
+  outbox: Line[];
   /** The bridge sent the last line, or owes an answer: nothing unasked goes out until the captain replies. */
   waiting?: boolean;
   /** The newest conversation round whose reply Slack got: a reply that answers several messages goes out once. */
@@ -210,7 +238,7 @@ export function loadState(file: string): State {
   } catch {
     // No state yet, or an unreadable one: start empty.
   }
-  const { lastHandled, ...rest } = saved;
+  const { lastHandled, outbox, ...rest } = saved;
   // A file from before the sweep names only its last handled message: nothing older is read again.
   const heard = rest.heard ?? lastHandled;
   return {
@@ -219,6 +247,7 @@ export function loadState(file: string): State {
     inbox: [],
     outbox: [],
     ...rest,
+    outbox: ((outbox ?? []) as unknown[]).flatMap((one) => lineOf(one) ?? []),
     ...(heard ? { heard, floor: rest.floor ?? heard } : {}),
   };
 }
@@ -340,6 +369,10 @@ const CARD_CLOSED = "That card is closed. Send your words as a new message inste
 export class Bridge {
   state: State;
   private chain: Promise<void> = Promise.resolve();
+  /** The serve lane: what the captain asks for by a word runs here, never behind the slow jobs of `chain`. */
+  private lane: Promise<void> = Promise.resolve();
+  /** Messages a pass-on is working on right now, so the lane and the chain never pass one on twice. */
+  private busy = new Set<Heard>();
   private collecting = false;
   private toldUnreachable = false;
   private lastError = new Map<string, string>();
@@ -363,13 +396,25 @@ export class Bridge {
     return this.chain;
   }
 
+  /** Runs a job on the serve lane, in order with the other lane jobs; its failure is logged, not thrown. */
+  private onLane<T>(job: () => Promise<T>): Promise<T | undefined> {
+    const next = this.lane.then(job);
+    this.lane = next.then(
+      () => {},
+      (e) => this.o.log(`error: ${redact(String(e.message ?? e))}`),
+    );
+    return next.catch(() => undefined);
+  }
+
   /** Resolves once every taken-in message is answered or given up on. */
   async idle() {
     do {
       await this.chain;
+      await this.lane;
       if (this.collecting) await sleep(this.o.replyPollMs ?? 2000);
     } while (this.collecting);
     await this.chain;
+    await this.lane;
   }
 
   /** True once after a sweep found a message a live connection should have delivered. */
@@ -379,21 +424,35 @@ export class Bridge {
     return was;
   }
 
-  /** Called for each Socket Mode events_api payload, and by the sweep. */
+  /**
+   * Called for each Socket Mode events_api payload. A go-ahead, a typed choice and the "Sent" line run on the
+   * serve lane at once; only the call to the first mate waits in the chain.
+   */
   handleEvent(event: SlackEvent, teamId?: string) {
     if (!acceptsEvent(event, teamId, this.o.who)) {
       this.o.log(`ignored an event: type=${event.type} subtype=${event.subtype ?? ""}`);
       return Promise.resolve();
     }
-    return this.queue(() => this.take(event));
+    const heard = this.hear(event);
+    if (!heard) return Promise.resolve();
+    const reacted = this.react(heard, Date.now());
+    if (heard.goAhead || heard.choice) return reacted;
+    return Promise.all([reacted, this.queue(() => this.work())]).then(() => {});
   }
 
+  /** The sweep's way in: the same intake, with the call to the first mate left to the sweep's own work. */
   private async take(event: SlackEvent) {
+    const heard = this.hear(event);
+    if (heard) await this.react(heard, Date.now());
+  }
+
+  /** Takes a message in, with no waiting: saved before anything is sent, so a failure still knows the captain asked. */
+  private hear(event: SlackEvent): { item?: Heard; goAhead: boolean; choice: boolean; thread?: string } | undefined {
     const ts = event.ts as string;
     const { state } = this;
     if (state.taken.includes(ts) || (state.floor !== undefined && Number(ts) <= Number(state.floor))) {
       this.o.log(`already heard ${ts}, or it is older than where the bridge began`);
-      return;
+      return undefined;
     }
     state.taken.push(ts);
     if (state.taken.length > 300) state.taken.shift();
@@ -405,21 +464,56 @@ export class Bridge {
       ? Object.entries(state.cards).find(([, c]) => c.ts === event.thread_ts)?.[0]
       : undefined;
     this.o.log(`heard ${ts}${card ? " in a card's thread" : ""}`);
-    if (card) {
-      state.inbox.push({ ts, text, card, thread: event.thread_ts, hash: state.cards[card]?.hash });
-    } else if (isGoAhead(text) && state.outbox.length > 0) {
-      // Saved before the line goes out: if it cannot go now, the next try still knows the captain asked.
-      state.waiting = false;
+    const choice = card !== undefined && choiceOf(text, state.cards[card]?.choices ?? []) !== undefined;
+    if (isGoAhead(text) && !choice) {
       this.save();
-      if (!(await this.pump())) await this.send("Nothing is waiting.");
+      return { goAhead: true, choice: false, thread: event.thread_ts };
+    }
+    let item: Heard;
+    if (card) {
+      item = { ts, text, card, thread: event.thread_ts, hash: state.cards[card]?.hash };
     } else {
       // New words end the answer before them: its unsent sentences are stale.
-      state.outbox = state.outbox.filter((held) => !("text" in held));
-      state.inbox.push({ ts, text });
+      state.outbox = state.outbox.filter((line) => line.kind !== "answer");
+      item = { ts, text };
       state.waiting = true;
     }
+    state.inbox.push(item);
     this.save();
-    await this.work();
+    return { item, goAhead: false, choice };
+  }
+
+  /** What the captain's word asks for right now, on the serve lane. */
+  private async react(heard: { item?: Heard; goAhead: boolean; choice: boolean; thread?: string }, since: number) {
+    const item = heard.item;
+    if (heard.goAhead) {
+      await this.onLane(() => this.serve(since, heard.thread));
+    } else if (item && heard.choice) {
+      await this.onLane(async () => {
+        await this.passOn(item);
+        await this.pumpNow();
+      });
+    } else if (item && !item.card) {
+      await this.onLane(() => this.sent(item));
+    }
+  }
+
+  /** "next": posts the top waiting line from memory, or says none waits. No command call is made. */
+  private async serve(since: number, thread?: string) {
+    // The captain replied: the line they hold is read.
+    this.state.waiting = false;
+    if (!(await this.deliver())) {
+      const channel = this.state.channel ?? (await this.openChannel());
+      await this.post(channel, "Nothing waiting.", thread);
+    }
+    this.o.log(`served next in ${Date.now() - since} ms`);
+  }
+
+  /** The instant line for words that go to the first mate; its answer later rewrites it. */
+  private async sent(item: Heard) {
+    const sent = await this.send("Sent.");
+    item.sentTs = sent.ts;
+    this.save();
   }
 
   /**
@@ -428,46 +522,12 @@ export class Bridge {
    * each stream in order, and one stuck card cannot hold up the rest.
    */
   private async work() {
-    const { state } = this;
     const blocked = new Set<string>();
-    for (const item of [...state.inbox]) {
-      if (item.said !== undefined) continue;
+    for (const item of [...this.state.inbox]) {
+      if (item.said !== undefined || this.busy.has(item)) continue;
       const stream = item.card ?? "";
       if (blocked.has(stream)) continue;
-      try {
-        if (item.card) await this.cardWords(item);
-        else await this.say(item);
-        this.toldUnreachable = false;
-        this.lastError.delete(item.ts);
-      } catch (e) {
-        const why = redact(String((e as Error).message ?? e));
-        // The same failure every half minute is one line, not hundreds.
-        if (this.lastError.get(item.ts) !== why) this.o.log(`could not pass on ${item.ts}: ${why}`);
-        this.lastError.set(item.ts, why);
-        item.why = reasonOf(why);
-        const tooOld = Date.now() - Number(item.ts) * 1000 > KEEP_TRYING_MS;
-        if (/No open card/.test(why)) {
-          this.drop(item);
-          await this.send(CARD_CLOSED, item.thread);
-          continue;
-        }
-        if (/code: REFUSED/.test(why)) {
-          // The app's own answer: asking again repeats it, and a later success would act on stale words.
-          this.drop(item);
-          await this.send(`Infinitary did not take that choice: ${reasonOf(why)} Open the card on your Mac.`, item.thread);
-          continue;
-        }
-        if (/VALIDATION_ERROR/.test(why) || tooOld) {
-          this.drop(item);
-          await this.send("I could not pass that message on.", item.thread);
-          continue;
-        }
-        if (!this.toldUnreachable && /NO_CHANNEL|could not reach|timed out|ETIMEDOUT/i.test(why)) {
-          this.toldUnreachable = true;
-          await this.send("I cannot reach your first mate right now. I will pass your message on when I can.", item.thread);
-        }
-        blocked.add(stream);
-      }
+      if (!(await this.passOn(item))) blocked.add(stream);
     }
     this.save();
     await this.alarm();
@@ -475,6 +535,49 @@ export class Bridge {
       await this.pump();
     } finally {
       this.collectSoon();
+    }
+  }
+
+  /** Passes one message on. False when the app cannot take it yet: it stays, and holds back its own stream. */
+  private async passOn(item: Heard): Promise<boolean> {
+    if (item.said !== undefined || this.busy.has(item)) return true;
+    this.busy.add(item);
+    try {
+      if (item.card) await this.cardWords(item);
+      else await this.say(item);
+      this.toldUnreachable = false;
+      this.lastError.delete(item.ts);
+      return true;
+    } catch (e) {
+      const why = redact(String((e as Error).message ?? e));
+      // The same failure every half minute is one line, not hundreds.
+      if (this.lastError.get(item.ts) !== why) this.o.log(`could not pass on ${item.ts}: ${why}`);
+      this.lastError.set(item.ts, why);
+      item.why = reasonOf(why);
+      const tooOld = Date.now() - Number(item.ts) * 1000 > KEEP_TRYING_MS;
+      if (/No open card/.test(why)) {
+        this.drop(item);
+        await this.send(CARD_CLOSED, item.thread);
+        return true;
+      }
+      if (/code: REFUSED/.test(why)) {
+        // The app's own answer: asking again repeats it, and a later success would act on stale words.
+        this.drop(item);
+        await this.send(`Infinitary did not take that choice: ${reasonOf(why)} Open the card on your Mac.`, item.thread);
+        return true;
+      }
+      if (/VALIDATION_ERROR/.test(why) || tooOld) {
+        this.drop(item);
+        await this.send("I could not pass that message on.", item.thread);
+        return true;
+      }
+      if (!this.toldUnreachable && /NO_CHANNEL|could not reach|timed out|ETIMEDOUT/i.test(why)) {
+        this.toldUnreachable = true;
+        await this.send("I cannot reach your first mate right now. I will pass your message on when I can.", item.thread);
+      }
+      return false;
+    } finally {
+      this.busy.delete(item);
     }
   }
 
@@ -535,9 +638,6 @@ export class Bridge {
       }
       // The next waiting line is this reply's one answer, so the choice is confirmed on the card's own line.
       await this.edit(entry.ts, `${entry.hash}\n_${chose}_`);
-      this.state.waiting = false;
-    } else if (isGoAhead(item.text) && this.state.outbox.length > 0) {
-      this.drop(item);
       this.state.waiting = false;
     } else {
       await this.o.axi(["card", "reply", id, "--", item.text]);
@@ -623,9 +723,10 @@ export class Bridge {
       if (by?.reply) {
         // One reply can answer several messages: Slack gets it once. A plain okay is a fine answer.
         if (isNewer(by, this.state.told)) {
-          await this.answer(sentencesOf(by.reply.words ?? by.reply.text), "Okay.");
+          this.addAnswer(sentencesOf(by.reply.words ?? by.reply.text));
           this.state.told = { at: by.at, id: by.id };
         }
+        await this.tell([item], `Answer ready, reply next (${this.state.outbox.length} waiting).`);
         this.drop(item);
         this.o.log(
           by === round
@@ -640,22 +741,30 @@ export class Bridge {
         this.o.log(`gave up on ${item.ts}`);
       } else if (!waiting.some((one) => one.nudged) && (reply || age > (this.o.nudgeMs ?? 45 * 1000))) {
         // One sign of life for a burst, not one per message.
-        await this.answer(reply ? sentencesOf(reply.text) : [], "Working on it.");
+        await this.tell(waiting, (reply ? sentencesOf(reply.text)[0] : undefined) ?? "Working on it.");
         item.nudged = true;
       }
     }
     this.save();
   }
 
-  /**
-   * Sends the first sentence and holds the rest for the captain's replies; the unsent rest of an earlier
-   * answer is stale. Nothing is recorded before Slack took the line, so a failed send is tried again.
-   */
-  private async answer(sentences: string[], otherwise: string) {
-    const [first = otherwise, ...rest] = sentences;
-    const held = [...rest.map((text) => ({ text })), ...this.state.outbox.filter((one) => !("text" in one))];
-    await this.send(first, undefined, held.length);
-    this.state.outbox = held;
+  /** Queues an answer's sentences ahead of other lines; the unsent rest of an earlier answer is stale. */
+  private addAnswer(sentences: string[]) {
+    const { state } = this;
+    state.outbox = [
+      ...state.outbox.filter((line) => line.kind !== "answer"),
+      ...(sentences.length > 0 ? sentences : ["Okay."]).map((text): Line => ({ kind: "answer", text })),
+    ];
+    this.save();
+  }
+
+  /** Rewrites the "Sent" lines of these messages; with none to rewrite, posts the words as a line. */
+  private async tell(items: Heard[], words: string) {
+    // The lane posts the "Sent" lines, so one still on its way is waited for.
+    await this.lane;
+    const lines = items.flatMap((item) => (item.sentTs ? [item.sentTs] : []));
+    if (lines.length === 0) await this.send(words);
+    for (const ts of lines) await this.edit(ts, words);
   }
 
   /** Posts one line; everything else then waits for the captain's reply. */
@@ -667,42 +776,52 @@ export class Bridge {
     return sent;
   }
 
+  /** Sends the next waiting line, unless the captain already holds an unanswered one. True when a line went out. */
+  private pump(): Promise<boolean> {
+    return this.onLane(() => this.pumpNow()).then(Boolean);
+  }
+
+  private async pumpNow(): Promise<boolean> {
+    return this.state.waiting ? false : this.deliver();
+  }
+
   /**
-   * Sends the next waiting line, unless the captain already holds an unanswered one.
-   * A waiting line whose card has closed is dropped, never posted. True when a line went out.
+   * Posts the top waiting line: answers first, then decisions, then updates. It needs nothing from Infinitary, so
+   * it is quick. A line whose card has closed is dropped, never posted. True when a line went out.
    */
-  private async pump(): Promise<boolean> {
+  private async deliver(): Promise<boolean> {
     const { state } = this;
-    if (state.waiting) return false;
-    let open: CardRow[] | undefined;
-    while (state.outbox.length > 0) {
-      const held = state.outbox[0] as Held;
-      const left = state.outbox.length - 1;
-      let sent = false;
-      if ("text" in held) {
-        await this.send(held.text, undefined, left);
-        sent = true;
-      } else {
-        open ??= await this.openCards();
-        const row = open.find((one) => one.id === held.card);
-        const entry = state.cards[held.card];
-        if (!row) this.o.log("dropped a waiting line: its card closed");
-        else if (held.line !== undefined && entry && !entry.closed) {
-          await this.send(held.line, entry.ts, left);
-          sent = true;
-        } else if (held.line === undefined && !entry) {
-          await this.postCard(row, left);
-          sent = true;
-        }
+    for (;;) {
+      const at = state.outbox.reduce(
+        (best, line, i) => (best < 0 || RANK[line.kind] < RANK[(state.outbox[best] as Line).kind] ? i : best),
+        -1,
+      );
+      if (at < 0) return false;
+      const [line] = state.outbox.splice(at, 1) as [Line];
+      const entry = line.card ? state.cards[line.card] : undefined;
+      if (line.thread ? !entry || entry.closed : line.card !== undefined && entry !== undefined) {
+        this.o.log("dropped a waiting line: its card closed or was already sent");
+        this.save();
+        continue;
       }
-      state.outbox.shift();
+      const left = state.outbox.length;
+      // Held before the first wait, so no other line goes out beside this one.
+      const was = state.waiting;
+      state.waiting = true;
+      try {
+        const sent = await this.send(line.text, line.thread ? entry?.ts : undefined, left);
+        if (line.card && !line.thread)
+          state.cards[line.card] = { ts: sent.ts, hash: line.text, threadLines: line.threadLines ?? 0, choices: line.choices ?? [] };
+      } catch (e) {
+        state.outbox.splice(at, 0, line);
+        state.waiting = was;
+        this.save();
+        throw e;
+      }
       this.save();
-      if (sent) {
-        this.o.log(`sent a waiting line, ${left} left`);
-        return true;
-      }
+      this.o.log(`sent a waiting line, ${left} left`);
+      return true;
     }
-    return false;
   }
 
   private async openCards(): Promise<CardRow[]> {
@@ -716,16 +835,6 @@ export class Bridge {
 
   private async threadOf(id: string): Promise<{ who: string; text: string }[]> {
     return ((await this.o.axi(["card", "thread", id])) as { replies?: { who: string; text: string }[] }).replies ?? [];
-  }
-
-  private async postCard(row: CardRow, stillWaiting: number) {
-    const choices = await this.choicesOf(row.id);
-    // Lines already in the card's thread are part of what the card says now; only later ones follow it to Slack.
-    const threadLines = (await this.threadOf(row.id)).length;
-    const text = cardText(row, choices);
-    const sent = await this.send(text, undefined, stillWaiting);
-    this.state.cards[row.id] = { ts: sent.ts, hash: text, threadLines, choices };
-    this.save();
   }
 
   private blocks(words: string) {
@@ -752,6 +861,7 @@ export class Bridge {
     return this.queue(() => this.syncNow());
   }
 
+  /** Renders each new card into a ready line, rewrites revised cards in place and marks ended ones. */
   private async syncNow() {
     const { state } = this;
     const rows = await this.openCards();
@@ -759,8 +869,21 @@ export class Bridge {
     for (const row of rows) {
       const known = state.cards[row.id];
       if (!known) {
-        if (!state.outbox.some((held) => "card" in held && held.card === row.id && held.line === undefined))
-          state.outbox.push({ card: row.id });
+        // Lines already in the card's thread are part of what the card says now; only later ones follow it to Slack.
+        const choices = await this.choicesOf(row.id);
+        const threadLines = (await this.threadOf(row.id)).length;
+        const ready: Line = {
+          kind: choices.length > 0 ? "decision" : "update",
+          text: cardText(row, choices),
+          card: row.id,
+          choices,
+          threadLines,
+        };
+        // Looked up after the waits: the line may have been posted, or already queued, meanwhile.
+        const queued = state.outbox.find((line) => line.card === row.id && !line.thread);
+        if (queued) Object.assign(queued, ready);
+        else if (!state.cards[row.id]) state.outbox.push(ready);
+        this.save();
         continue;
       }
       const choices = await this.choicesOf(row.id);
@@ -772,7 +895,7 @@ export class Bridge {
       }
       const lines = await this.threadOf(row.id);
       for (const line of lines.slice(known.threadLines)) {
-        if (line.who !== "captain") state.outbox.push({ card: row.id, line: line.text });
+        if (line.who !== "captain") state.outbox.push({ kind: "update", card: row.id, thread: true, text: line.text });
         known.threadLines++;
       }
       this.save();
@@ -784,7 +907,7 @@ export class Bridge {
       this.save();
     }
     const before = state.outbox.length;
-    state.outbox = state.outbox.filter((held) => !("card" in held) || open.has(held.card));
+    state.outbox = state.outbox.filter((line) => line.card === undefined || open.has(line.card));
     if (state.outbox.length < before) this.o.log(`dropped ${before - state.outbox.length} waiting lines: their cards closed`);
     this.save();
     await this.pump();
