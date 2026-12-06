@@ -6,21 +6,28 @@ connects out to Slack (Socket Mode), so it needs no open port.
 
 ## How it talks
 
-- **Every message gets an answer.** Your message goes to the first mate and
-  its answer comes back as one line. An answer that takes longer than 45
-  seconds gets `Working on it.` first. Messages sent in a burst get one answer
-  between them, as in the app, also when you typed the last of them in the app
-  itself. A paused first mate's receipt (`Your message is saved.`) comes at
-  once and its answer when it is back.
-- **One line at a time.** Everything else waits for your reply: the rest of a
-  long answer, a new card, a card author's reply. Each line says how many more
-  wait. Reply `ok` (or `next`, or a thumbs up) for the next one. Any other
-  words go to the first mate, and drop the unsent rest of the answer before
-  them.
+- **Every message gets an answer, and `next` never waits for one.** Words
+  for the first mate get an instant `Sent.` line, and go to the first mate in
+  the background. When its answer lands, that line turns into `Answer ready,
+  reply next (N waiting).` and the answer joins the queue. An answer that takes
+  longer than 45 seconds first turns the line into `Working on it.`. Messages
+  sent in a burst get one answer between them, as in the app, also when you
+  typed the last of them in the app itself. A paused first mate's receipt
+  (`Your message is saved.`) shows at once and its answer comes when it is back.
+- **A queue of ready lines, one line at a time.** Cards, a card author's
+  replies and the sentences of answers are rendered into lines as they appear
+  and wait in a queue kept on disk. Reply `next` (or `ok`, or a thumbs up) and
+  the top line is posted straight from memory: no command call, no first mate,
+  logged as `served next in N ms`. With nothing queued it says `Nothing
+  waiting.` A go-ahead in a card's thread does the same and is never sent to
+  the card. Order: answers to you, then decisions (cards with choices), then
+  updates; the oldest first within each. Each line says how many more wait.
+  New words drop the unsent rest of the answer before them. A line whose card
+  closed is removed before you see it.
 - **A card is one line**: the task key, then what it needs, with a decision's
   choices numbered below. Reply in the card's Slack thread with a number or a
-  label to decide; any other words go to the card as a reply. A card that
-  closed while it waited is never sent. A secret's Allow is marked
+  label to decide (pressed at once, without waiting on anything else); any
+  other words go to the card as a reply. A secret's Allow is marked
   `(confirm on your Mac)`: Infinitary then asks for Touch ID or your password
   there, and the bridge does not get around that.
 - **Nothing you send is lost.** After every reconnect, on waking from sleep
@@ -72,11 +79,11 @@ launchctl kickstart -k "gui/$(id -u)/org.nix-community.home.slack-bridge"
 
 `~/Library/Logs/slack-bridge.log` follows each message by its Slack time:
 `heard`, `passed ... to the first mate`, `answered ... after N s`. It also
-shows `sweep found N missed`, `woke after N s; reconnecting` and
+shows `served next in N ms`, `sweep found N missed`, `woke after N s; reconnecting` and
 `could not pass on ...` with the reason. Tokens are never logged.
 
-State (the card to message map, and what still waits for an answer or for
-your reply): the `state.json` beside the config, mode 0600.
+State (the card to message map, the queue of ready lines, and what still waits
+for an answer): the `state.json` beside the config, mode 0600.
 
 ## Notes
 
