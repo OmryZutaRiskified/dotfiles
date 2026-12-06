@@ -174,6 +174,12 @@ export type Heard = {
   round?: string;
   /** The captain was told this one is still being worked on, or kept by a paused first mate. */
   nudged?: boolean;
+  /** The card's text when the captain typed a choice: a changed card is never pressed with words meant for the old one. */
+  hash?: string;
+  /** The captain was told this message is stalled. */
+  alarmed?: boolean;
+  /** Why the app last did not take it. */
+  why?: string;
 };
 
 /** A line held until the captain's next reply: a card, a card author's thread line, or the rest of an answer. */
@@ -285,6 +291,11 @@ export function webOf(token: string, base: string): Web {
   };
 }
 
+/** The app's own words from a failed command's output: the line after "error:". */
+function reasonOf(why: string): string {
+  return /error: ([^\n]*)/.exec(why)?.[1]?.trim() || why.slice(0, 120);
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ---- the bridge ----
@@ -321,6 +332,9 @@ const STALE_AFTER_S = 60;
 const CLOCK_SLACK_MS = 5000;
 const KEEP_TRYING_MS = 24 * 60 * 60 * 1000;
 const GIVE_UP_MS = 30 * 60 * 1000;
+// A typed choice is pressed only soon after it was typed; later, the captain no longer knows what it would decide.
+const CHOICE_FRESH_MS = 2 * 60 * 1000;
+const STALL_MS = 3 * 60 * 1000;
 const CARD_CLOSED = "That card is closed. Send your words as a new message instead.";
 
 export class Bridge {
@@ -328,6 +342,7 @@ export class Bridge {
   private chain: Promise<void> = Promise.resolve();
   private collecting = false;
   private toldUnreachable = false;
+  private lastError = new Map<string, string>();
   private stale = false;
   private started = Date.now();
 
@@ -391,7 +406,7 @@ export class Bridge {
       : undefined;
     this.o.log(`heard ${ts}${card ? " in a card's thread" : ""}`);
     if (card) {
-      state.inbox.push({ ts, text, card, thread: event.thread_ts });
+      state.inbox.push({ ts, text, card, thread: event.thread_ts, hash: state.cards[card]?.hash });
     } else if (isGoAhead(text) && state.outbox.length > 0) {
       // Saved before the line goes out: if it cannot go now, the next try still knows the captain asked.
       state.waiting = false;
@@ -407,22 +422,39 @@ export class Bridge {
     await this.work();
   }
 
-  /** Passes on each taken-in message in order. One the app cannot take right now stays for the next try. */
+  /**
+   * Passes on each taken-in message. One the app cannot take right now stays for the next try, and holds back only
+   * the later messages of its own stream (the direct messages, or one card's thread): the first mate still reads
+   * each stream in order, and one stuck card cannot hold up the rest.
+   */
   private async work() {
     const { state } = this;
+    const blocked = new Set<string>();
     for (const item of [...state.inbox]) {
       if (item.said !== undefined) continue;
+      const stream = item.card ?? "";
+      if (blocked.has(stream)) continue;
       try {
         if (item.card) await this.cardWords(item);
         else await this.say(item);
         this.toldUnreachable = false;
+        this.lastError.delete(item.ts);
       } catch (e) {
         const why = redact(String((e as Error).message ?? e));
-        this.o.log(`could not pass on ${item.ts}: ${why}`);
+        // The same failure every half minute is one line, not hundreds.
+        if (this.lastError.get(item.ts) !== why) this.o.log(`could not pass on ${item.ts}: ${why}`);
+        this.lastError.set(item.ts, why);
+        item.why = reasonOf(why);
         const tooOld = Date.now() - Number(item.ts) * 1000 > KEEP_TRYING_MS;
         if (/No open card/.test(why)) {
           this.drop(item);
           await this.send(CARD_CLOSED, item.thread);
+          continue;
+        }
+        if (/code: REFUSED/.test(why)) {
+          // The app's own answer: asking again repeats it, and a later success would act on stale words.
+          this.drop(item);
+          await this.send(`Infinitary did not take that choice: ${reasonOf(why)} Open the card on your Mac.`, item.thread);
           continue;
         }
         if (/VALIDATION_ERROR/.test(why) || tooOld) {
@@ -430,20 +462,31 @@ export class Bridge {
           await this.send("I could not pass that message on.", item.thread);
           continue;
         }
-        if (!this.toldUnreachable) {
+        if (!this.toldUnreachable && /NO_CHANNEL|could not reach|timed out|ETIMEDOUT/i.test(why)) {
           this.toldUnreachable = true;
           await this.send("I cannot reach your first mate right now. I will pass your message on when I can.", item.thread);
         }
-        // Later messages wait behind this one, so the first mate reads them in order.
-        break;
+        blocked.add(stream);
       }
     }
     this.save();
+    await this.alarm();
     try {
       await this.pump();
     } finally {
       this.collectSoon();
     }
+  }
+
+  /** Once, tells the captain what holds the oldest message that has waited too long to be passed on. */
+  private async alarm() {
+    const stuck = this.state.inbox.find((item) => item.said === undefined);
+    if (!stuck || Date.now() - Number(stuck.ts) * 1000 < STALL_MS || stuck.alarmed) return;
+    stuck.alarmed = true;
+    this.save();
+    const why = stuck.why ?? "the first mate has not taken it yet";
+    this.o.log(`stalled: ${stuck.ts} has waited over ${STALL_MS / 60_000} minutes: ${why}`);
+    await this.send(`Your message "${stuck.text.slice(0, 60)}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`);
   }
 
   private drop(item: Heard) {
@@ -477,6 +520,11 @@ export class Bridge {
     }
     const choice = choiceOf(item.text, entry.choices ?? []);
     if (choice) {
+      if (Date.now() - Number(item.ts) * 1000 > CHOICE_FRESH_MS || (item.hash !== undefined && item.hash !== entry.hash)) {
+        this.drop(item);
+        await this.send("I did not press that choice: it came too long ago or the card changed since. Answer again on the current card.", item.thread);
+        return;
+      }
       await this.o.axi(["card", "act", id, choice.id]);
       this.drop(item);
       this.o.log(`pressed a choice for ${item.ts}`);
@@ -970,6 +1018,8 @@ export async function main() {
   let stop = false;
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => (stop = true));
   const stopped = () => stop;
+  // What was stuck in the saved state when the bridge stopped is tried, or given up on, right away.
+  void bridge.retry();
   const sockets = socketLoop({
     appToken,
     base,
