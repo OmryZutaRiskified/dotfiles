@@ -447,11 +447,11 @@ test("replying with a number or a label in a decision's thread presses that choi
   const { bridge, calls } = rig(mate.axi);
   await bridge.syncCards();
   const ts = bridge.state.cards.c1.ts;
-  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "2" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "2" }, "T1");
   assert.deepEqual(mate.asked.at(-1), ["card", "act", "c1", "wait"]);
   assert.equal(calls.at(-1)?.body.text, "Chose: Not yet");
   assert.equal(calls.at(-1)?.body.thread_ts, ts);
-  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "Merge" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "Merge" }, "T1");
   assert.deepEqual(mate.asked.at(-1), ["card", "act", "c1", "merge"]);
 });
 
@@ -461,7 +461,7 @@ test("a choice made while lines wait is confirmed on the card's own line, and th
   const { bridge, calls, posts } = rig(mate.axi);
   await bridge.syncCards();
   const ts = bridge.state.cards.c1.ts;
-  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "1" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "1" }, "T1");
   await bridge.idle();
   assert.ok(mate.asked.some((a) => a.join(" ") === "card act c1 merge"));
   const edit = calls.find((c) => c.method === "chat.update");
@@ -486,10 +486,10 @@ test("a secret's allow choices say they are confirmed on the Mac, on the card an
     "*DOTF-13*: Give the deploy key secret to “Publish the site”?\n1. Allow once (confirm on your Mac)\n2. Don't allow\n3. Always allow this (confirm on your Mac)",
   );
   const ts = bridge.state.cards.s1.ts;
-  await bridge.handleEvent({ ...dm, ts: "101.1", thread_ts: ts, text: "Allow once" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "Allow once" }, "T1");
   assert.deepEqual(mate.asked.at(-1), ["card", "act", "s1", "allow-once:828d5e9e-7659-4618-bc54-24510bd15da9"]);
   assert.equal(calls.at(-1)?.body.text, "Chose: Allow once. Now confirm it on your Mac with Touch ID or your password.");
-  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "2" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(0.5), thread_ts: ts, text: "2" }, "T1");
   assert.equal(calls.at(-1)?.body.text, "Chose: Don't allow");
 });
 
@@ -514,7 +514,7 @@ test("a note has no choices, and its author's later thread lines wait for the ca
   assert.equal(posts().length, 1);
   await bridge.handleEvent({ ...dm, ts: "101.1", text: "ok" }, "T1");
   assert.deepEqual(calls.filter((c) => c.body.thread_ts === ts).map((c) => c.body.text), ["from the card author"]);
-  await bridge.handleEvent({ ...dm, ts: "102.1", thread_ts: ts, text: "1" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(0.5), thread_ts: ts, text: "1" }, "T1");
   assert.deepEqual(mate.asked.at(-1), ["card", "reply", "n1", "--", "1"]);
 });
 
@@ -830,4 +830,127 @@ test("the running program answers a direct message, and after its connection dro
     await slack.close();
     t.diagnostic(`the program's log:\n${log}`);
   }
+});
+
+// The captain's ask (stall): Infinitary refused a card choice, and every later message waited behind it.
+const refusal = "card act failed: error: This action changed or still waits for other work. Read its current card before confirming.\ncode: REFUSED\nhelp[1]: infinitary-axi card show c1";
+
+function refusing(mate: ReturnType<typeof firstMate>, error: () => string | null) {
+  const inner = mate.axi;
+  return (async (a: string[]) => {
+    const failure = a[0] === "card" && a[1] === "act" ? error() : null;
+    if (failure) {
+      mate.asked.push(a);
+      throw new Error(failure);
+    }
+    return inner(a);
+  }) as Axi;
+}
+
+test("a refused card choice is answered in its thread with the app's reason, and never pressed later", async () => {
+  const mate = board(decision.list);
+  let refuse: string | null = refusal;
+  const { bridge, calls, posts } = rig(refusing(mate, () => refuse));
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "1" }, "T1");
+  await bridge.idle();
+  const reply = calls.filter((c) => c.method === "chat.postMessage").at(-1)?.body;
+  assert.equal(reply.text, "Infinitary did not take that choice: This action changed or still waits for other work. Read its current card before confirming. Open the card on your Mac.");
+  assert.equal(reply.thread_ts, ts);
+  assert.ok(!posts().some((text) => /cannot reach/.test(text)));
+  refuse = null;
+  for (let i = 0; i < 3; i++) await bridge.retry();
+  assert.equal(mate.asked.filter((a) => a[1] === "act").length, 1);
+  assert.deepEqual(bridge.state.inbox, []);
+});
+
+test("a refused card choice does not stop the next direct message from reaching the first mate", async () => {
+  const mate = board(decision.list);
+  const { bridge } = rig(refusing(mate, () => refusal));
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: slackTs(2), thread_ts: ts, text: "2" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), text: "are you there?" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["are you there?"]);
+});
+
+test("a card that cannot take a choice yet holds back only its own thread, not the direct messages", async () => {
+  const mate = board(decision.list);
+  const { bridge } = rig(refusing(mate, () => "card act failed: error: This choice is not ready. Wait for the card to return.\ncode: NOT_READY"));
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: slackTs(2), thread_ts: ts, text: "2" }, "T1");
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), text: "hello" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["hello"]);
+  assert.equal(bridge.state.inbox.length, 1);
+});
+
+const notReady = "card act failed: error: This choice is not ready. Wait for the card to return.\ncode: NOT_READY";
+const pressed = (mate: ReturnType<typeof firstMate>) => mate.asked.filter((a) => a[1] === "act").length;
+
+test("a choice that was not ready for two minutes is dropped with a line, never pressed afterwards", async () => {
+  const mate = board(decision.list);
+  let failure: string | null = notReady;
+  const { bridge, posts } = rig(refusing(mate, () => failure));
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "1" }, "T1");
+  assert.equal(bridge.state.inbox.length, 1);
+  bridge.state.inbox[0].ts = slackTs(600);
+  failure = null;
+  await bridge.retry();
+  assert.equal(pressed(mate), 1);
+  assert.deepEqual(bridge.state.inbox, []);
+  assert.ok(posts().some((text) => /did not press that choice/.test(text)));
+});
+
+test("a choice typed for a card that has since changed is dropped with a line, never pressed", async () => {
+  const mate = board(decision.list);
+  let failure: string | null = notReady;
+  const { bridge, posts } = rig(refusing(mate, () => failure));
+  await bridge.syncCards();
+  const ts = bridge.state.cards.c1.ts;
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: ts, text: "1" }, "T1");
+  bridge.state.cards.c1.hash = "the card as it is now";
+  failure = null;
+  await bridge.retry();
+  assert.equal(pressed(mate), 1);
+  assert.deepEqual(bridge.state.inbox, []);
+  assert.ok(posts().some((text) => /did not press that choice/.test(text)));
+});
+
+// The goal: a live stall must not repeat. A choice already stuck in the saved state when the bridge starts is
+// given up on, and the direct messages held behind it go through.
+test("a bridge started with an old choice stuck in its saved state drops it and passes on the held direct messages", async () => {
+  const mate = board(decision.list);
+  const first = rig(refusing(mate, () => notReady));
+  await first.bridge.syncCards();
+  const ts = first.bridge.state.cards.c1.ts;
+  await first.bridge.handleEvent({ ...dm, ts: slackTs(2), thread_ts: ts, text: "2" }, "T1");
+  await first.bridge.handleEvent({ ...dm, ts: slackTs(1), text: "U there?" }, "T1");
+  assert.deepEqual(mate.said, ["U there?"]);
+  const saved = JSON.parse(readFileSync(first.stateFile, "utf8"));
+  saved.inbox = saved.inbox.map((item: any) => ({ ...item, ts: slackTs(3600) }));
+  writeFileSync(first.stateFile, JSON.stringify(saved));
+  const before = pressed(mate);
+  const restarted = rig(mate.axi, { stateFile: first.stateFile });
+  await restarted.bridge.retry();
+  assert.equal(pressed(mate), before);
+  assert.ok(!restarted.bridge.state.inbox.some((item) => item.card));
+  assert.ok(restarted.posts().some((text) => /did not press that choice/.test(text)));
+});
+
+test("a message stuck for minutes gets one line in Slack saying what holds it", async () => {
+  const mate = firstMate();
+  mate.unreachable = true;
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, ts: slackTs(600) }, "T1");
+  await bridge.retry();
+  await bridge.retry();
+  const alarms = posts().filter((text) => /has not reached your first mate/.test(text));
+  assert.equal(alarms.length, 1);
+  assert.match(alarms[0], /could not reach Infinitary/);
 });
