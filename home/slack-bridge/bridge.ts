@@ -252,13 +252,24 @@ export type Web = (method: string, body: Record<string, unknown>) => Promise<Rec
 // A call to Slack that never returns would hold every later line behind it.
 const SLACK_TIMEOUT_MS = 30_000;
 
+/**
+ * Every Slack method reads form-encoded arguments, and some (conversations.replies) read nothing else: a JSON
+ * body is ignored there and the call fails. JSON is kept for the calls that carry blocks, where Slack asks for it.
+ */
 export function webOf(token: string, base: string): Web {
   return async (method, body) => {
+    const plainValues = Object.values(body).every((value) => typeof value !== "object");
+    const form = new URLSearchParams(
+      Object.entries(body).flatMap(([key, value]) => (value === undefined ? [] : [[key, String(value)]])),
+    );
     for (let attempt = 0; ; attempt++) {
       const res = await fetch(`${base}/${method}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify(body),
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": plainValues ? "application/x-www-form-urlencoded" : "application/json; charset=utf-8",
+        },
+        body: plainValues ? form.toString() : JSON.stringify(body),
         signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
       });
       if (res.status === 429 && attempt < 5) {
@@ -743,8 +754,13 @@ export class Bridge {
     const found = [...(((await this.o.web("conversations.history", { channel, oldest, limit: 200 })).messages ?? []) as SlackEvent[])];
     for (const entry of Object.values(state.cards)) {
       if (entry.closed) continue;
-      const thread = await this.o.web("conversations.replies", { channel, ts: entry.ts, oldest, limit: 200 });
-      found.push(...((thread.messages ?? []) as SlackEvent[]).filter((m) => m.ts !== entry.ts));
+      try {
+        const thread = await this.o.web("conversations.replies", { channel, ts: entry.ts, oldest, limit: 200 });
+        found.push(...((thread.messages ?? []) as SlackEvent[]).filter((m) => m.ts !== entry.ts));
+      } catch (e) {
+        // One thread Slack will not read must not stop the read-back of the direct message and the other threads.
+        this.o.log(`could not read a card's thread: ${redact(String((e as Error).message ?? e))}`);
+      }
     }
     const missed = found
       .map((m) => ({ ...m, type: "message", channel_type: "im", channel }))
