@@ -29,6 +29,10 @@ const until = async (done: () => boolean) => {
   assert.ok(done(), "waited at least ten seconds for it");
 };
 
+let said = 0;
+/** The captain says next in the direct message: resolves once the bridge has answered it. */
+const next = (bridge: Bridge, text = "next") => bridge.handleEvent({ ...dm, text, ts: (Date.now() / 1000 + ++said).toFixed(6) }, "T1");
+
 /** Every bridge a test made. Emptied after it, so a failed test's bridge stops looking for answers and the run can end. */
 const bridges: Bridge[] = [];
 afterEach(() => {
@@ -36,7 +40,7 @@ afterEach(() => {
 });
 
 function rig(axi: Axi, extra: Record<string, unknown> = {}) {
-  const calls: { method: string; body: any }[] = [];
+  const calls: { method: string; body: any; ts?: string }[] = [];
   /**
    * What Slack keeps: the direct message's history, and each thread by its first message's time. `refusals` posts
    * fail first. `unreadable` threads fail with Slack's error for a thread it cannot find.
@@ -52,13 +56,24 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
       if (slack.unreadable.has(body.ts as string)) throw new Error("slack conversations.replies: thread_not_found");
       return { ok: true, messages: slack.threads[body.ts as string] ?? [] };
     }
-    return { ok: true, ts: `9${++n}.0`, channel: { id: "D1" } };
+    const ts = `9${++n}.0`;
+    if (method === "chat.postMessage") calls.at(-1)!.ts = ts;
+    return { ok: true, ts, channel: { id: "D1" } };
   };
   const stateFile = (extra.stateFile as string | undefined) ?? join(dir(), "state.json");
   const bridge = new Bridge({ who, web, axi, log: () => {}, replyPollMs: 1, ...extra, stateFile });
   bridges.push(bridge);
   const posts = () => calls.filter((c) => c.method === "chat.postMessage").map((c) => c.body.text as string);
-  return { bridge, calls, posts, slack, stateFile };
+  /** What the captain's Slack shows: each line's newest words, in the order the lines were posted. */
+  const shown = () => {
+    const lines = new Map<string, string>();
+    for (const c of calls) {
+      if (c.method === "chat.postMessage") lines.set(c.ts as string, c.body.text);
+      else if (c.method === "chat.update") lines.set(c.body.ts, c.body.text);
+    }
+    return [...lines.values()];
+  };
+  return { bridge, calls, posts, shown, slack, stateFile };
 }
 
 type Card = { id: string; kind: string; title: string; from: string };
@@ -126,25 +141,34 @@ test("only the captain's plain direct message counts", () => {
   assert.equal(acceptsEvent({ ...dm, bot_id: "B1" }, "T1", who), false);
 });
 
-// The captain's ask: one sentence, then wait for their reply. One message in, one line back.
-test("a direct message reaches the first mate and gets exactly one line back, its answer", async () => {
+// The captain's ask (SCR-205): other words get an instant "Sent"; the answer joins the queue and the "Sent" line
+// says so, and "next" brings it.
+test("a direct message gets an instant Sent line, which becomes Answer ready, and next brings the answer", async () => {
   const mate = firstMate();
-  const { bridge, posts, stateFile } = rig(mate.axi);
+  const { bridge, posts, calls, stateFile } = rig(mate.axi);
   await bridge.handleEvent(dm, "T1");
   await bridge.idle();
   assert.deepEqual(mate.asked[0], ["say", "--", "hello"]);
-  assert.deepEqual(posts(), ["On it."]);
+  assert.deepEqual(posts(), ["Sent."]);
+  const edit = calls.find((c) => c.method === "chat.update");
+  assert.equal(edit?.body.ts, "91.0");
+  assert.equal(edit?.body.text, "Answer ready, reply next (1 waiting).");
+  await next(bridge);
+  assert.deepEqual(posts(), ["Sent.", "On it."]);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
 });
 
 // The goal: every message gets the first mate's answer, also when Slack cannot take the line at first.
-test("an answer Slack could not take is sent again until it goes out, once", { timeout: 30_000 }, async () => {
+test("a line Slack could not take stays at the top of the queue, and goes out once on the next try", async () => {
   const mate = firstMate();
   const { bridge, posts, slack } = rig(mate.axi);
-  slack.refusals = 2;
   await bridge.handleEvent(dm, "T1");
   await bridge.idle();
-  assert.deepEqual(posts(), ["On it."]);
+  slack.refusals = 1;
+  await next(bridge);
+  assert.deepEqual(posts(), ["Sent."]);
+  await next(bridge);
+  assert.deepEqual(posts(), ["Sent.", "On it."]);
   assert.deepEqual(mate.said, ["hello"]);
 });
 
@@ -160,17 +184,20 @@ test("a message from someone else reaches nothing", { timeout: 30_000 }, async (
 // app keeps a turn's reply beside the newest message it read: that one line answers the burst.
 test("messages sent in a burst reach the first mate without waiting on each other, and one reply answers them all", { timeout: 30_000 }, async () => {
   const mate = firstMate(() => null);
-  const { bridge, posts } = rig(mate.axi, { nudgeMs: 0 });
+  const { bridge, shown } = rig(mate.axi, { nudgeMs: 0 });
   await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
   await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
   await bridge.handleEvent({ ...dm, text: "three", ts: "3.3" }, "T1");
   assert.deepEqual(mate.said, ["one", "two", "three"]);
-  await until(() => posts().length === 1);
+  await until(() => shown().every((line) => line === "Working on it."));
   await looksAgain(mate);
-  assert.deepEqual(posts(), ["Working on it."]);
+  assert.deepEqual(shown(), ["Working on it.", "Working on it.", "Working on it."]);
   mate.reply("three", "All three are filed.");
   await bridge.idle();
-  assert.deepEqual(posts(), ["Working on it.", "All three are filed."]);
+  assert.deepEqual(shown(), Array(3).fill("Answer ready, reply next (1 waiting)."));
+  await next(bridge);
+  assert.equal(shown().at(-1), "All three are filed.");
+  assert.equal(shown().length, 4);
 });
 
 // The goal: every message the captain sends gets the first mate's answer, and Slack shows it. When the captain
@@ -182,7 +209,8 @@ test("messages answered beside a later one typed in the app get that answer in S
   await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
   mate.typed("three", { text: "All three are filed." });
   await bridge.idle();
-  assert.deepEqual(posts(), ["All three are filed."]);
+  await next(bridge);
+  assert.deepEqual(posts().slice(2), ["All three are filed."]);
   assert.deepEqual(mate.said, ["one", "two"]);
 });
 
@@ -196,7 +224,10 @@ test("a message gets the reply of the turn that read it, not a newer reply to wo
   mate.reply("two", "One and two are filed.");
   mate.typed("three", { text: "Three is filed." });
   await bridge.idle();
-  assert.deepEqual(posts(), ["One and two are filed."]);
+  await next(bridge);
+  assert.deepEqual(posts().slice(2), ["One and two are filed."]);
+  await next(bridge);
+  assert.equal(posts().at(-1), "Nothing waiting.");
 });
 
 // The goal: every message gets the first mate's answer. Beside a message the captain took back the app writes
@@ -206,18 +237,19 @@ test("a later message the captain took back in the app is not an answer", { time
   const { bridge, posts } = rig(mate.axi);
   await bridge.handleEvent(dm, "T1");
   mate.typed("never mind", { text: "Reverted before your first mate read it", eligibility: "completed", withdrawn: true }, { takenBack: true });
-  await looksAgain(mate, () => posts().length > 0);
-  assert.deepEqual(posts(), []);
+  await looksAgain(mate);
+  assert.deepEqual(posts(), ["Sent."]);
   mate.reply("hello", "Done.");
   await bridge.idle();
-  assert.deepEqual(posts(), ["Done."]);
+  await next(bridge);
+  assert.deepEqual(posts(), ["Sent.", "Done."]);
 });
 
 // The goal: every message gets the first mate's answer. A first mate paused on a spent allowance keeps the
 // message, says so in the app's own words, and answers hours later.
 test("a paused first mate's receipt is passed on once, and its answer still comes when it is back", { timeout: 30_000 }, async () => {
   const mate = firstMate(() => null);
-  const { bridge, posts } = rig(mate.axi);
+  const { bridge, shown } = rig(mate.axi);
   const receipt = {
     text: "Your message is saved. Claude has used up its allowance (resets Fri). Your first mate answers it when the allowance resets, or choose another model for your first mate in Settings, under Intelligence.",
     eligibility: "queued",
@@ -225,12 +257,13 @@ test("a paused first mate's receipt is passed on once, and its answer still come
   await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
   await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
   for (const round of mate.rounds) round.reply = receipt;
-  await until(() => posts().length === 1);
+  await until(() => shown().every((line) => line === "Your message is saved."));
   await looksAgain(mate);
-  assert.deepEqual(posts(), ["Your message is saved.\n_2 more waiting - reply ok for the next._"]);
+  assert.deepEqual(shown(), ["Your message is saved.", "Your message is saved."]);
   mate.rounds[0].reply = { text: "Both are done.", eligibility: "completed" };
   await bridge.idle();
-  assert.deepEqual(posts().slice(1), ["Both are done."]);
+  await next(bridge);
+  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting).", "Answer ready, reply next (1 waiting).", "Both are done."]);
 });
 
 test("a retried Slack delivery of one message is sent once", async () => {
@@ -243,16 +276,18 @@ test("a retried Slack delivery of one message is sent once", async () => {
 });
 
 // The captain asked why no answer came: silence must mean nothing, so slow work says so once, then answers.
-test("an answer that is slow gets one line saying so, then the answer when it comes", { timeout: 30_000 }, async () => {
+test("an answer that is slow turns the Sent line into Working on it, then Answer ready when it comes", { timeout: 30_000 }, async () => {
   const mate = firstMate(() => null);
-  const { bridge, posts } = rig(mate.axi, { nudgeMs: 0 });
+  const { bridge, shown } = rig(mate.axi, { nudgeMs: 0 });
   await bridge.handleEvent(dm, "T1");
-  await until(() => posts().length === 1);
+  await until(() => shown()[0] === "Working on it.");
   await looksAgain(mate);
-  assert.deepEqual(posts(), ["Working on it."]);
+  assert.deepEqual(shown(), ["Working on it."]);
   mate.reply("hello", "Done.");
   await bridge.idle();
-  assert.deepEqual(posts(), ["Working on it.", "Done."]);
+  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting)."]);
+  await next(bridge);
+  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting).", "Done."]);
 });
 
 // The cause of the unanswered evening was a sleeping Mac, which cannot finish an answer it owes.
@@ -269,25 +304,26 @@ test("the computer is held awake while a message waits for its answer, and relea
 });
 
 // The captain's ask: one sentence at a time, the next only after their reply.
-test("a long answer comes one sentence per reply, a bare ok asks for the next, and new words drop the rest", async () => {
+test("a long answer comes one sentence per next, and new words drop the rest", async () => {
   const mate = firstMate((words) =>
     words === "status?" ? "I filed it. The fix is in review. It merges after your click." : "Okay.",
   );
   const { bridge, posts } = rig(mate.axi);
   await bridge.handleEvent({ ...dm, text: "status?", ts: "1.1" }, "T1");
   await bridge.idle();
-  assert.deepEqual(posts(), ["I filed it.\n_2 more waiting - reply ok for the next._"]);
-  await bridge.handleEvent({ ...dm, text: "ok", ts: "2.1" }, "T1");
-  await bridge.idle();
-  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply ok for the next._");
+  assert.deepEqual(posts(), ["Sent."]);
+  await next(bridge, "ok");
+  assert.equal(posts().at(-1), "I filed it.\n_2 more waiting - reply next._");
+  await next(bridge);
+  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply next._");
   assert.deepEqual(mate.said, ["status?"]);
   await bridge.handleEvent({ ...dm, text: "thanks", ts: "3.1" }, "T1");
   await bridge.idle();
+  await next(bridge);
   assert.equal(posts().at(-1), "Okay.");
-  await bridge.handleEvent({ ...dm, text: "ok", ts: "4.1" }, "T1");
-  await bridge.idle();
-  assert.deepEqual(mate.said, ["status?", "thanks", "ok"]);
-  assert.equal(posts().length, 4);
+  await next(bridge);
+  assert.equal(posts().at(-1), "Nothing waiting.");
+  assert.deepEqual(mate.said, ["status?", "thanks"]);
 });
 
 // The captain's ask: anything long comes as a link, and a link must arrive whole to open.
@@ -323,7 +359,9 @@ test("a message sent while the connection was down is found afterwards and answe
   await bridge.sweep();
   await bridge.idle();
   assert.deepEqual(mate.said, ["before", "during"]);
-  assert.deepEqual(posts(), ["Answer to before.", "Answer to during."]);
+  // New words end the answer before them, as the captain asked: only the newest answer is left to bring.
+  await next(bridge);
+  assert.equal(posts().at(-1), "Answer to during.");
   await bridge.handleEvent({ ...missed, channel_type: "im", channel: "D1" }, "T1");
   await bridge.sweep();
   await bridge.idle();
@@ -371,13 +409,14 @@ test("while the first mate cannot be reached messages are kept, the captain is t
   mate.unreachable = true;
   await bridge.handleEvent({ ...dm, text: "one", ts: slackTs(2) }, "T1");
   await bridge.handleEvent({ ...dm, text: "two", ts: slackTs(1) }, "T1");
-  assert.deepEqual(posts(), ["I cannot reach your first mate right now. I will pass your message on when I can."]);
+  assert.equal(posts().filter((text) => /cannot reach/.test(text)).length, 1);
   assert.deepEqual(mate.said, []);
   mate.unreachable = false;
   await bridge.retry();
   await bridge.idle();
   assert.deepEqual(mate.said, ["one", "two"]);
-  assert.deepEqual(posts().slice(1), ["Answer to one.", "Answer to two."]);
+  await next(bridge);
+  assert.equal(posts().at(-1), "Answer to two.");
 });
 
 test("a bridge restarted while a message waits for its answer does not send the words again", async () => {
@@ -390,6 +429,7 @@ test("a bridge restarted while a message waits for its answer does not send the 
   await after.bridge.sweep();
   await after.bridge.idle();
   assert.deepEqual(mate.said, ["hello"]);
+  await next(after.bridge);
   assert.deepEqual(after.posts(), ["Done."]);
   await before.bridge.idle();
 });
@@ -432,9 +472,11 @@ test("cards come one per reply, and a card that closed while it waited is never 
   const { bridge, posts } = rig(mate.axi);
   await bridge.syncCards();
   assert.deepEqual(posts(), [
-    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_2 more waiting - reply ok for the next._",
+    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_2 more waiting - reply next._",
   ]);
+  // The card watch sees c2 close and takes its line out of the queue before the captain asks for it.
   mate.cards = [decision.list, third];
+  await bridge.syncCards();
   await bridge.handleEvent({ ...dm, text: "Okay", ts: "101.1" }, "T1");
   await bridge.idle();
   assert.deepEqual(posts().slice(1), ["*DOTF-16*: Rebuild finished."]);
@@ -493,6 +535,105 @@ test("a secret's allow choices say they are confirmed on the Mac, on the card an
   assert.equal(calls.at(-1)?.body.text, "Chose: Don't allow");
 });
 
+// The captain's ask (SCR-205): next gets back at once, with no AI and no wait. Nothing waiting is an answer too.
+test("next with nothing waiting says so at once and never reaches the first mate", async () => {
+  const mate = board();
+  const { bridge, posts } = rig(mate.axi);
+  await next(bridge);
+  await next(bridge, "ok");
+  await next(bridge, "\u{1F44D}");
+  assert.deepEqual(posts(), ["Nothing waiting.", "Nothing waiting.", "Nothing waiting."]);
+  assert.deepEqual(mate.asked, []);
+});
+
+test("next brings a queued card from memory: one Slack post and no command call", async () => {
+  const mate = board(note, decision.list);
+  const { bridge, calls } = rig(mate.axi);
+  await bridge.handleEvent(dm, "T1");
+  await bridge.idle();
+  await bridge.syncCards();
+  await next(bridge);
+  const asked = mate.asked.length;
+  const before = calls.length;
+  await next(bridge);
+  assert.equal(mate.asked.length, asked);
+  assert.deepEqual(calls.slice(before).map((c) => c.method), ["chat.postMessage"]);
+  assert.match(calls.at(-1)?.body.text, /^\*DOTF-13\*: Merge the Slack bridge fix\?.*\n1\. Merge\n2\. Not yet/);
+});
+
+// The captain's pick (SCR-205): answers to them first, then decisions, then updates, the oldest first within each.
+test("next brings answers, then decisions, then updates, whatever order they were queued in", async () => {
+  const later = { id: "n2", kind: "note", title: "Rebuild finished.", from: "DOTF-16" };
+  const mate = board(note, later, decision.list);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent(dm, "T1");
+  await bridge.idle();
+  await bridge.syncCards();
+  assert.deepEqual(posts(), ["Sent."]);
+  for (let i = 0; i < 4; i++) await next(bridge);
+  assert.deepEqual(posts().slice(1).map((text) => text.split("\n")[0]), [
+    "On it.",
+    "*DOTF-13*: Merge the Slack bridge fix? It is ready.",
+    "*DOTF-13*: Hello world was sent.",
+    "*DOTF-16*: Rebuild finished.",
+  ]);
+});
+
+// The captain's ask (SCR-205): never wait for the slow part. A card refresh reads every open card.
+test("next is answered while a card refresh is still reading the cards", async () => {
+  const mate = board(decision.list, note);
+  let hold: Promise<void> | undefined;
+  const { bridge, posts } = rig(async (args) => {
+    if (hold && args[1] === "list") await hold;
+    return mate.axi(args);
+  });
+  await bridge.syncCards();
+  assert.equal(posts().length, 1);
+  let release = () => {};
+  hold = new Promise<void>((r) => (release = r));
+  const refresh = bridge.syncCards();
+  await next(bridge);
+  assert.match(posts()[1] as string, /^\*DOTF-13\*: Hello world was sent\./);
+  release();
+  await refresh;
+});
+
+test("a card that closed after it was queued is never served", async () => {
+  const mate = board(decision.list, note);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  mate.cards = [decision.list];
+  await bridge.syncCards();
+  await next(bridge);
+  assert.deepEqual(posts().slice(1), ["Nothing waiting."]);
+  assert.equal(bridge.state.cards.n1, undefined);
+});
+
+// SCR-205: a go-ahead in a card's thread brings the next line; it is never a reply to the card.
+test("ok in a card's thread brings the next line and is not sent to the card", async () => {
+  const mate = board(decision.list, note);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  await bridge.handleEvent({ ...dm, ts: slackTs(1), thread_ts: bridge.state.cards.c1.ts, text: "ok" }, "T1");
+  assert.equal(posts().at(-1), "*DOTF-13*: Hello world was sent.");
+  assert.deepEqual(mate.asked.filter((a) => a[1] === "reply" || a[0] === "say"), []);
+});
+
+// Saved before lines were rendered: held cards and thread lines were bare references, held answers bare text.
+test("a queue saved by the earlier bridge is read back as ready lines, and a bare card is rendered again", async () => {
+  const mate = board(note);
+  const stateFile = join(dir(), "state.json");
+  writeFileSync(stateFile, JSON.stringify({
+    cards: { n1: { ts: "50.1", hash: "x", threadLines: 0 } }, channel: "D1", heard: slackTs(5), floor: slackTs(5),
+    outbox: [{ text: "Held sentence." }, { card: "n1", line: "from the author" }, { card: "gone" }],
+  }));
+  const { bridge, posts, calls } = rig(mate.axi, { stateFile });
+  await next(bridge);
+  await next(bridge);
+  assert.deepEqual(posts(), ["Held sentence.\n_1 more waiting - reply next._", "from the author"]);
+  assert.equal(calls.at(-1)?.body.thread_ts, "50.1");
+});
+
 test("words that name no choice are sent to the card as a reply, with a hint to decide by number", async () => {
   const mate = board(decision.list);
   const { bridge, calls } = rig(mate.axi);
@@ -525,7 +666,9 @@ test("words typed in a card's thread while the connection was down reach the car
   await bridge.handleEvent({ ...dm, ts: slackTs(600) }, "T1");
   await bridge.idle();
   await bridge.syncCards();
+  // The answer to the first message comes first, then the card.
   await bridge.handleEvent({ ...dm, text: "ok", ts: slackTs(500) }, "T1");
+  await next(bridge);
   await bridge.idle();
   const ts = bridge.state.cards.n1.ts;
   slack.threads[ts] = [
@@ -546,11 +689,13 @@ test("a card thread Slack cannot read does not stop the read-back of the direct 
   await bridge.idle();
   await bridge.syncCards();
   await bridge.handleEvent({ ...dm, text: "ok", ts: slackTs(500) }, "T1");
+  await next(bridge);
   slack.unreadable.add(bridge.state.cards.n1.ts);
   slack.history = [{ type: "message", user: "U1", team: "T1", text: "sent while down", ts: slackTs(200) }];
   await bridge.sweep();
   await bridge.idle();
   assert.deepEqual(mate.said, ["hello", "sent while down"]);
+  await next(bridge);
   assert.equal(posts().at(-1), "On it.");
 });
 
@@ -723,6 +868,10 @@ async function standInSlack() {
           ? { ok: false, error: "invalid_arguments" }
           : { ok: true, messages: thread.filter((m, i) => i === 0 || Number(m.ts) > Number(body.oldest)) };
       }
+      if (method === "chat.update") {
+        const edited = slack.posts.find((post) => post.ts === body.ts);
+        if (edited) edited.text = body.text;
+      }
       if (method === "chat.postMessage") {
         const ts = slackTs();
         slack.posts.push({ text: body.text, ts });
@@ -810,7 +959,9 @@ test("the running program answers a direct message, and after its connection dro
     await reaches("the program connects", () => slack.connections === 1 && /connected to Slack/.test(log));
     await reaches("the open card is posted", () => slack.posts.length === 1);
     slack.deliver("hello");
-    await reaches("the first answer is posted", () => slack.posts.length === 2);
+    await reaches("the Sent line turns into Answer ready", () => slack.posts[1]?.text === "Answer ready, reply next (1 waiting).");
+    slack.deliver("next");
+    await reaches("the first answer is posted", () => slack.posts.length === 3);
     slack.socket?.destroy();
     const card = slack.posts[0] as { text: string; ts: string };
     // Slack gives every message of a conversation its own time.
@@ -819,10 +970,20 @@ test("the running program answers a direct message, and after its connection dro
       { type: "message", bot_id: "B1", text: card.text, ts: card.ts },
       { type: "message", user: "U1", team: "T1", text: "thanks, noted", ts: slackTs(0.001), thread_ts: card.ts },
     ] as { ts: string }[];
-    await reaches("the second answer is posted", () => slack.posts.length === 3);
+    await reaches("the second Sent line is posted", () => slack.posts.length === 4);
     await reaches("the thread's words reach the card", () => replied().length === 1);
+    await reaches("the second answer is ready", () => slack.posts[3]?.text === "Answer ready, reply next (1 waiting).");
+    slack.deliver("next");
+    await reaches("the second answer is posted", () => slack.posts.length === 5);
     assert.equal(slack.connections, 2);
-    assert.deepEqual(slack.posts.map((post) => post.text), ["*DOTF-13*: Hello world was sent.", "Heard: hello.", "Heard: sent while down."]);
+    assert.deepEqual(slack.posts.map((post) => post.text), [
+      "*DOTF-13*: Hello world was sent.", "Answer ready, reply next (1 waiting).", "Heard: hello.",
+      "Answer ready, reply next (1 waiting).", "Heard: sent while down.",
+    ]);
+    // The captain's ask (SCR-205): next comes back at once, with no first mate in between.
+    const served = [...log.matchAll(/served next in (\d+) ms/g)].map((m) => Number(m[1]));
+    assert.equal(served.length, 2);
+    assert.ok(served.every((ms) => ms < 500), `served in ${served} ms`);
     assert.deepEqual(said(), ["hello", "sent while down"]);
     assert.deepEqual(replied(), [["n1", "thanks, noted"]]);
   } finally {
