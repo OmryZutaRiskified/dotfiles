@@ -9,8 +9,9 @@ connects out to Slack (Socket Mode), so it needs no open port.
 - **Every message gets an answer.** Your message goes to the first mate and
   its answer comes back as one line. An answer that takes longer than 45
   seconds gets `Working on it.` first. Messages sent in a burst get one answer
-  between them, as in the app. A paused first mate's receipt (`Your message is
-  saved.`) comes at once and its answer when it is back.
+  between them, as in the app, also when you typed the last of them in the app
+  itself. A paused first mate's receipt (`Your message is saved.`) comes at
+  once and its answer when it is back.
 - **One line at a time.** Everything else waits for your reply: the rest of a
   long answer, a new card, a card author's reply. Each line says how many more
   wait. Reply `ok` (or `next`, or a thumbs up) for the next one. Any other

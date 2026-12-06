@@ -193,6 +193,8 @@ export type State = {
   outbox: Held[];
   /** The bridge sent the last line, or owes an answer: nothing unasked goes out until the captain replies. */
   waiting?: boolean;
+  /** The newest conversation round whose reply Slack got: a reply that answers several messages goes out once. */
+  told?: { at: number; id: string };
 };
 
 export function loadState(file: string): State {
@@ -304,8 +306,12 @@ export type Options = {
 };
 
 type CardRow = { id: string; title: string; from?: string };
-type Reply = { text: string; words?: string; eligibility?: string };
+type Reply = { text: string; words?: string; eligibility?: string; withdrawn?: boolean };
 type Round = { id: string; at: number; kind: string; you?: string; reply?: Reply | null };
+
+/** The app's own order of rounds: a later time, then the greater id. */
+const isNewer = (round: Round, than?: { at: number; id: string }) =>
+  !than || round.at > than.at || (round.at === than.at && round.id > than.id);
 
 // How far before the newest taken-in message the sweep reads, to find one the socket skipped.
 const SWEEP_OVERLAP_S = 30 * 60;
@@ -554,20 +560,30 @@ export class Bridge {
     const rounds = await this.rounds();
     // A receipt from a paused first mate is not its answer: that comes when it is back.
     const kept = (reply?: Reply | null) => reply?.eligibility === "queued";
-    // The app keeps a turn's reply beside the newest message it read, so that reply also answers the older ones.
-    const answered = rounds.findIndex((r) => r.reply && !kept(r.reply));
     for (const item of waiting) {
       const round = this.roundOf(item, rounds);
       const reply = round?.reply;
       const age = Date.now() - (item.said as number);
-      if (reply && !kept(reply)) {
-        // A plain okay is a fine answer.
-        await this.answer(sentencesOf(reply.words ?? reply.text), "Okay.");
+      // The app keeps a turn's reply beside the newest message that turn read. So this message's answer is the
+      // oldest reply at or after its own round: its own, or the one beside a later message, also one the captain
+      // typed in the app itself. The line the app writes beside a message taken back is no turn's answer.
+      const by =
+        round &&
+        rounds
+          .slice(0, rounds.indexOf(round) + 1)
+          .findLast((r) => r.reply && !kept(r.reply) && (r === round || !r.reply.withdrawn));
+      if (by?.reply) {
+        // One reply can answer several messages: Slack gets it once. A plain okay is a fine answer.
+        if (isNewer(by, this.state.told)) {
+          await this.answer(sentencesOf(by.reply.words ?? by.reply.text), "Okay.");
+          this.state.told = { at: by.at, id: by.id };
+        }
         this.drop(item);
-        this.o.log(`answered ${item.ts} after ${Math.round(age / 1000)} s`);
-      } else if (round && answered >= 0 && rounds.indexOf(round) > answered) {
-        this.drop(item);
-        this.o.log(`answered ${item.ts} by the reply to a later message`);
+        this.o.log(
+          by === round
+            ? `answered ${item.ts} after ${Math.round(age / 1000)} s`
+            : `answered ${item.ts} by the reply to a later message`,
+        );
       } else if (age > (kept(reply) ? KEEP_TRYING_MS : (this.o.replyGiveUpMs ?? GIVE_UP_MS))) {
         // One line for a burst nobody answered, not one per message.
         if (this.state.inbox.filter((one) => one.said !== undefined).length === 1)
