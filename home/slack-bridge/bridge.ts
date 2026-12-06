@@ -63,7 +63,13 @@ const LINE_CHARS = 160;
 /** The app confirms an allowed secret on the computer itself; pressed from Slack, that step is easy to miss. */
 const confirmedOnMac = (choice: Choice) => /^allow-/.test(choice.id);
 
-/** One sentence per card: the task key, then what it needs, then a decision's choices as numbered short labels. */
+/** How the app's command names the sender of the first mate's own cards. */
+const FIRST_MATE = "your first mate";
+
+/**
+ * One sentence per card: the task key, then what it needs, then a decision's choices as numbered short labels.
+ * The first mate's own cards name no sender: the captain asked for only the words.
+ */
 export function cardText(card: { title: string; from?: string }, choices: Choice[] = []): string {
   const from = (card.from ?? "").replace(/\*/g, "").trim() || "Card";
   let need = card.title.replace(/\s+/g, " ").trim();
@@ -71,7 +77,7 @@ export function cardText(card: { title: string; from?: string }, choices: Choice
   const lines = choices.map(
     (c, i) => `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}${confirmedOnMac(c) ? " (confirm on your Mac)" : ""}`,
   );
-  return [`*${from}*: ${need}`, ...lines].join("\n");
+  return [from.toLowerCase() === FIRST_MATE ? need : `*${from}*: ${need}`, ...lines].join("\n");
 }
 
 /** Maps a captain's reply to a choice by its number, label or button id; undefined when it names none. */
