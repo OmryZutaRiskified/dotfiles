@@ -53,7 +53,8 @@
     inherit user;
     autoMigrate = true;  # adopt the pre-existing /opt/homebrew install instead of erroring
   };
-  # Launch these apps at login (Twingate/Border0 are IT-installed). `open -a` is a no-op if already running.
+  # Launch these apps at login (Twingate/Border0 are IT-installed; Rectangle is installed outside Homebrew, see casks).
+  # `open -a` is a no-op if already running.
   launchd.user.agents = builtins.listToAttrs (map (app: {
     name = "autostart-${app}";
     value.serviceConfig = {
@@ -61,7 +62,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" ]);
+  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" "macshot" "Rectangle" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
@@ -79,6 +80,8 @@
       "handy"     # offline speech-to-text (open source)
       # Maccy (clipboard history) stays as the existing root-owned /Applications/Maccy.app:
       # the cask cannot replace it, so listing it here fails every rebuild. Fresh Mac: re-add "maccy".
+      # Rectangle (window snapping) is the same case: /Applications/Rectangle.app is root-owned and not
+      # a Homebrew install, so it is not listed; it still launches at login via launchd above.
       "thaw"      # menu bar manager: hide icons, show ones behind the notch (Ice fork)
       "meetingbar"  # menu bar calendar; its global key joins the current or next Zoom meeting
       "whatsapp"  # official native client (self-updates)
