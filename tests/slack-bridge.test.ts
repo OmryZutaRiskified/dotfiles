@@ -62,6 +62,7 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
 }
 
 type Card = { id: string; kind: string; title: string; from: string };
+type Said = { text: string; words?: string; eligibility?: string; withdrawn?: true };
 
 /**
  * A stand-in first mate and card board. Answer shapes follow the app's command:
@@ -74,13 +75,17 @@ function firstMate(answer: (words: string) => string | null = () => "On it.") {
   const mate = {
     said: [] as string[],
     asked: [] as string[][],
-    rounds: [] as { id: string; at: number; kind: string; you: string; reply: { text: string; words?: string; eligibility?: string } | null; through: string }[],
+    rounds: [] as { id: string; at: number; kind: string; you: string; reply: Said | null; through?: string; takenBack?: true }[],
     cards: [] as Card[],
     actions: {} as Record<string, { id: string; label: string }[]>,
     threads: {} as Record<string, { who: string; text: string }[]>,
     unreachable: false,
     reply(words: string, text: string) {
       (mate.rounds.find((r) => r.you === words && !r.reply) as { reply: unknown }).reply = { text };
+    },
+    /** Words the captain typed in the app's own message box: the same round, without the command's mark. */
+    typed(words: string, reply: Said, more: { takenBack?: true } = {}) {
+      mate.rounds.unshift({ id: `ask-${mate.rounds.length + 1}`, at: Date.now(), kind: "message", you: words, reply, ...more });
     },
     axi: (async (a: string[]) => {
       mate.asked.push(a);
@@ -102,11 +107,14 @@ function firstMate(answer: (words: string) => string | null = () => "On it.") {
   return mate;
 }
 
-/** Resolves once the bridge has looked for answers a few more times: a line it should not send would be out by then. */
-async function looksAgain(mate: ReturnType<typeof firstMate>) {
+/**
+ * Resolves once the bridge has looked for answers a few more times: a line it should not send would be out by
+ * then. `sooner` ends the wait when that line is already out, for a bridge that stops looking once it sent it.
+ */
+async function looksAgain(mate: ReturnType<typeof firstMate>, sooner: () => boolean = () => false) {
   const looks = () => mate.asked.filter((a) => a[0] === "api").length;
   const seen = looks();
-  await until(() => looks() > seen + 2);
+  await until(() => sooner() || looks() > seen + 2);
 }
 
 test("only the captain's plain direct message counts", () => {
@@ -163,6 +171,46 @@ test("messages sent in a burst reach the first mate without waiting on each othe
   mate.reply("three", "All three are filed.");
   await bridge.idle();
   assert.deepEqual(posts(), ["Working on it.", "All three are filed."]);
+});
+
+// The goal: every message the captain sends gets the first mate's answer, and Slack shows it. When the captain
+// typed the newest message of a turn in the app itself, the reply beside it is the only answer the Slack ones get.
+test("messages answered beside a later one typed in the app get that answer in Slack, once", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
+  await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
+  mate.typed("three", { text: "All three are filed." });
+  await bridge.idle();
+  assert.deepEqual(posts(), ["All three are filed."]);
+  assert.deepEqual(mate.said, ["one", "two"]);
+});
+
+// The goal: every message gets the first mate's answer to it: the reply of the turn that read it, not a newer
+// reply to words the captain typed in the app afterwards.
+test("a message gets the reply of the turn that read it, not a newer reply to words typed in the app", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, text: "one", ts: "1.1" }, "T1");
+  await bridge.handleEvent({ ...dm, text: "two", ts: "2.2" }, "T1");
+  mate.reply("two", "One and two are filed.");
+  mate.typed("three", { text: "Three is filed." });
+  await bridge.idle();
+  assert.deepEqual(posts(), ["One and two are filed."]);
+});
+
+// The goal: every message gets the first mate's answer. Beside a message the captain took back the app writes
+// its own line, which no turn wrote: it answers nothing, and the real answer still comes.
+test("a later message the captain took back in the app is not an answer", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => null);
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent(dm, "T1");
+  mate.typed("never mind", { text: "Reverted before your first mate read it", eligibility: "completed", withdrawn: true }, { takenBack: true });
+  await looksAgain(mate, () => posts().length > 0);
+  assert.deepEqual(posts(), []);
+  mate.reply("hello", "Done.");
+  await bridge.idle();
+  assert.deepEqual(posts(), ["Done."]);
 });
 
 // The goal: every message gets the first mate's answer. A first mate paused on a spent allowance keeps the
