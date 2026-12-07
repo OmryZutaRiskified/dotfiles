@@ -121,7 +121,7 @@ export function isGoAhead(text: string): boolean {
 }
 
 function waitingNote(count: number): string {
-  return count > 0 ? `\n_${count} more waiting - reply next._` : "";
+  return count > 0 ? `\n_${count} more waiting - reply k._` : "";
 }
 
 type SlackEvent = {
@@ -732,7 +732,7 @@ export class Bridge {
           this.addAnswer(sentencesOf(by.reply.words ?? by.reply.text));
           this.state.told = { at: by.at, id: by.id };
         }
-        await this.tell([item], `Answer ready, reply next (${this.state.outbox.length} waiting).`);
+        await this.tell([item], `Answer ready, reply k (${this.state.outbox.length} waiting).`);
         this.drop(item);
         this.o.log(
           by === round

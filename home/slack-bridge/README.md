@@ -9,14 +9,14 @@ connects out to Slack (Socket Mode), so it needs no open port.
 - **Every message gets an answer, and `next` never waits for one.** Words
   for the first mate get an instant `Sent.` line, and go to the first mate in
   the background. When its answer lands, that line turns into `Answer ready,
-  reply next (N waiting).` and the answer joins the queue. An answer that takes
+  reply k (N waiting).` and the answer joins the queue. An answer that takes
   longer than 45 seconds first turns the line into `Working on it.`. Messages
   sent in a burst get one answer between them, as in the app, also when you
   typed the last of them in the app itself. A paused first mate's receipt
   (`Your message is saved.`) shows at once and its answer comes when it is back.
 - **A queue of ready lines, one line at a time.** Cards, a card author's
   replies and the sentences of answers are rendered into lines as they appear
-  and wait in a queue kept on disk. Reply `next` (or `ok`, or a thumbs up) and
+  and wait in a queue kept on disk. Reply `k` (or `next`, `ok`, or a thumbs up) and
   the top line is posted straight from memory: no command call, no first mate,
   logged as `served next in N ms`. With nothing queued it says `Nothing
   waiting.` A go-ahead in a card's thread does the same and is never sent to

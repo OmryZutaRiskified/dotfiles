@@ -152,7 +152,7 @@ test("a direct message gets an instant Sent line, which becomes Answer ready, an
   assert.deepEqual(posts(), ["Sent."]);
   const edit = calls.find((c) => c.method === "chat.update");
   assert.equal(edit?.body.ts, "91.0");
-  assert.equal(edit?.body.text, "Answer ready, reply next (1 waiting).");
+  assert.equal(edit?.body.text, "Answer ready, reply k (1 waiting).");
   await next(bridge);
   assert.deepEqual(posts(), ["Sent.", "On it."]);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
@@ -194,7 +194,7 @@ test("messages sent in a burst reach the first mate without waiting on each othe
   assert.deepEqual(shown(), ["Working on it.", "Working on it.", "Working on it."]);
   mate.reply("three", "All three are filed.");
   await bridge.idle();
-  assert.deepEqual(shown(), Array(3).fill("Answer ready, reply next (1 waiting)."));
+  assert.deepEqual(shown(), Array(3).fill("Answer ready, reply k (1 waiting)."));
   await next(bridge);
   assert.equal(shown().at(-1), "All three are filed.");
   assert.equal(shown().length, 4);
@@ -263,7 +263,7 @@ test("a paused first mate's receipt is passed on once, and its answer still come
   mate.rounds[0].reply = { text: "Both are done.", eligibility: "completed" };
   await bridge.idle();
   await next(bridge);
-  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting).", "Answer ready, reply next (1 waiting).", "Both are done."]);
+  assert.deepEqual(shown(), ["Answer ready, reply k (1 waiting).", "Answer ready, reply k (1 waiting).", "Both are done."]);
 });
 
 test("a retried Slack delivery of one message is sent once", async () => {
@@ -285,9 +285,9 @@ test("an answer that is slow turns the Sent line into Working on it, then Answer
   assert.deepEqual(shown(), ["Working on it."]);
   mate.reply("hello", "Done.");
   await bridge.idle();
-  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting)."]);
+  assert.deepEqual(shown(), ["Answer ready, reply k (1 waiting)."]);
   await next(bridge);
-  assert.deepEqual(shown(), ["Answer ready, reply next (1 waiting).", "Done."]);
+  assert.deepEqual(shown(), ["Answer ready, reply k (1 waiting).", "Done."]);
 });
 
 // The cause of the unanswered evening was a sleeping Mac, which cannot finish an answer it owes.
@@ -313,9 +313,9 @@ test("a long answer comes one sentence per next, and new words drop the rest", a
   await bridge.idle();
   assert.deepEqual(posts(), ["Sent."]);
   await next(bridge, "ok");
-  assert.equal(posts().at(-1), "I filed it.\n_2 more waiting - reply next._");
+  assert.equal(posts().at(-1), "I filed it.\n_2 more waiting - reply k._");
   await next(bridge);
-  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply next._");
+  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply k._");
   assert.deepEqual(mate.said, ["status?"]);
   await bridge.handleEvent({ ...dm, text: "thanks", ts: "3.1" }, "T1");
   await bridge.idle();
@@ -324,6 +324,23 @@ test("a long answer comes one sentence per next, and new words drop the rest", a
   await next(bridge);
   assert.equal(posts().at(-1), "Nothing waiting.");
   assert.deepEqual(mate.said, ["status?", "thanks"]);
+});
+
+// The captain's ask: reply just the letter k for the next line. Only the whole message counts, in either case.
+test("k or K alone brings the next line as next does, and k inside other words goes to the first mate", async () => {
+  const mate = firstMate((words) => (words === "status?" ? "I filed it. The fix is in review. It merges after your click." : "Okay."));
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.handleEvent({ ...dm, text: "status?", ts: "1.1" }, "T1");
+  await bridge.idle();
+  await next(bridge, "k");
+  assert.equal(posts().at(-1), "I filed it.\n_2 more waiting - reply k._");
+  await next(bridge, "K");
+  assert.equal(posts().at(-1), "The fix is in review.\n_1 more waiting - reply k._");
+  await next(bridge);
+  assert.equal(posts().at(-1), "It merges after your click.");
+  await bridge.handleEvent({ ...dm, text: "k thanks", ts: "3.1" }, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["status?", "k thanks"]);
 });
 
 // The captain's ask: anything long comes as a link, and a link must arrive whole to open.
@@ -481,7 +498,7 @@ test("cards come one per reply, and a card that closed while it waited is never 
   const { bridge, posts } = rig(mate.axi);
   await bridge.syncCards();
   assert.deepEqual(posts(), [
-    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_2 more waiting - reply next._",
+    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet\n_2 more waiting - reply k._",
   ]);
   // The card watch sees c2 close and takes its line out of the queue before the captain asks for it.
   mate.cards = [decision.list, third];
@@ -639,7 +656,7 @@ test("a queue saved by the earlier bridge is read back as ready lines, and a bar
   const { bridge, posts, calls } = rig(mate.axi, { stateFile });
   await next(bridge);
   await next(bridge);
-  assert.deepEqual(posts(), ["Held sentence.\n_1 more waiting - reply next._", "from the author"]);
+  assert.deepEqual(posts(), ["Held sentence.\n_1 more waiting - reply k._", "from the author"]);
   assert.equal(calls.at(-1)?.body.thread_ts, "50.1");
 });
 
@@ -968,7 +985,7 @@ test("the running program answers a direct message, and after its connection dro
     await reaches("the program connects", () => slack.connections === 1 && /connected to Slack/.test(log));
     await reaches("the open card is posted", () => slack.posts.length === 1);
     slack.deliver("hello");
-    await reaches("the Sent line turns into Answer ready", () => slack.posts[1]?.text === "Answer ready, reply next (1 waiting).");
+    await reaches("the Sent line turns into Answer ready", () => slack.posts[1]?.text === "Answer ready, reply k (1 waiting).");
     slack.deliver("next");
     await reaches("the first answer is posted", () => slack.posts.length === 3);
     slack.socket?.destroy();
@@ -981,13 +998,13 @@ test("the running program answers a direct message, and after its connection dro
     ] as { ts: string }[];
     await reaches("the second Sent line is posted", () => slack.posts.length === 4);
     await reaches("the thread's words reach the card", () => replied().length === 1);
-    await reaches("the second answer is ready", () => slack.posts[3]?.text === "Answer ready, reply next (1 waiting).");
+    await reaches("the second answer is ready", () => slack.posts[3]?.text === "Answer ready, reply k (1 waiting).");
     slack.deliver("next");
     await reaches("the second answer is posted", () => slack.posts.length === 5);
     assert.equal(slack.connections, 2);
     assert.deepEqual(slack.posts.map((post) => post.text), [
-      "*DOTF-13*: Hello world was sent.", "Answer ready, reply next (1 waiting).", "Heard: hello.",
-      "Answer ready, reply next (1 waiting).", "Heard: sent while down.",
+      "*DOTF-13*: Hello world was sent.", "Answer ready, reply k (1 waiting).", "Heard: hello.",
+      "Answer ready, reply k (1 waiting).", "Heard: sent while down.",
     ]);
     // The captain's ask (SCR-205): next comes back at once, with no first mate in between.
     const served = [...log.matchAll(/served next in (\d+) ms/g)].map((m) => Number(m[1]));
