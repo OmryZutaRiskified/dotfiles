@@ -62,7 +62,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" "macshot" "Rectangle" ]);
+  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" "macshot" "Rectangle" "Maccy" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
