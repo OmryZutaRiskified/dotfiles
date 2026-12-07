@@ -464,6 +464,15 @@ test("a card is one sentence per task, posted once, edited when revised, and mar
   assert.match(calls.at(-1)?.body.text, /closed/);
 });
 
+// The captain's ask: a card of the first mate's own goes out without saying it is from the first mate.
+test("a card of the first mate's own posts only what it needs, with no sender before it", async () => {
+  // `from` as the app's command names the first mate on its own cards.
+  const mate = board({ ...decision.list, from: "your first mate" });
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  assert.deepEqual(posts(), ["Merge the Slack bridge fix? It is ready.\n1. Merge\n2. Not yet"]);
+});
+
 // The captain's ask: never many messages at once, and no line for a card that already closed.
 test("cards come one per reply, and a card that closed while it waited is never posted", async () => {
   const second = { id: "c2", kind: "note", title: "Tests passed.", from: "DOTF-14" };

@@ -25,9 +25,10 @@ connects out to Slack (Socket Mode), so it needs no open port.
   New words drop the unsent rest of the answer before them. A line whose card
   closed is removed before you see it.
 - **A card is one line**: the task key, then what it needs, with a decision's
-  choices numbered below. Reply in the card's Slack thread with a number or a
-  label to decide (pressed at once, without waiting on anything else); any
-  other words go to the card as a reply. A secret's Allow is marked
+  choices numbered below. The first mate's own cards show what they need
+  alone. Reply in the card's Slack thread with a number or a label to decide
+  (pressed at once, without waiting on anything else); any other words go to
+  the card as a reply. A secret's Allow is marked
   `(confirm on your Mac)`: Infinitary then asks for Touch ID or your password
   there, and the bridge does not get around that.
 - **Nothing you send is lost.** After every reconnect, on waking from sleep
