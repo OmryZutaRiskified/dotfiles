@@ -23,6 +23,7 @@ in
     awscli2
     kubectl
     k9s
+    argocd    # Argo CD CLI (nixpkgs 3.3.x, one minor from the 3.2.x staging server)
     terraform
     # firstmate (~/dev/firstmate) crew toolchain
     tmux
