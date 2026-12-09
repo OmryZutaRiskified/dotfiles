@@ -14,21 +14,27 @@ connects out to Slack (Socket Mode), so it needs no open port.
   sent in a burst get one answer between them, as in the app, also when you
   typed the last of them in the app itself. A paused first mate's receipt
   (`Your message is saved.`) shows at once and its answer comes when it is back.
-- **A queue of ready lines, one line at a time.** Cards, a card author's
-  replies and the sentences of answers are rendered into lines as they appear
-  and wait in a queue kept on disk. Reply `k` (or `next`, `ok`, or a thumbs up) and
-  the top line is posted straight from memory: no command call, no first mate,
+- **Every message is whole.** It says what it is about on its first line,
+  then carries all of it, then ends with one line saying what to reply:
+  - an answer names the words it answers, then gives the first mate's whole
+    answer;
+  - a card gives its task key and what it needs, the card's own words, and a
+    decision's choices numbered below, the recommended one marked;
+  - a card author's reply in its thread names the card and who wrote it.
+- **A queue of ready messages, one at a time.** Cards, a card author's
+  replies and answers are rendered into messages as they appear and wait in a
+  queue kept on disk. Reply `k` (or `next`, `ok`, or a thumbs up) and
+  the top one is posted straight from memory: no command call, no first mate,
   logged as `served next in N ms`. With nothing queued it says `Nothing
   waiting.` A go-ahead in a card's thread does the same and is never sent to
   the card. Order: answers to you, then decisions (cards with choices), then
-  updates; the oldest first within each. Each line says how many more wait.
-  New words drop the unsent rest of the answer before them. A line whose card
-  closed is removed before you see it.
-- **A card is one line**: the task key, then what it needs, with a decision's
-  choices numbered below. The first mate's own cards show what they need
-  alone. Reply in the card's Slack thread with a number or a label to decide
-  (pressed at once, without waiting on anything else); any other words go to
-  the card as a reply. A secret's Allow is marked
+  updates; the oldest first within each. Each message's last line says how
+  many more wait. New words drop an answer you have not read yet. A message
+  whose card closed is removed before you see it.
+- **Answering a card**: the first mate's own cards show what they need
+  alone, with no task key. Reply in the card's Slack thread with a number or
+  a label to decide (pressed at once, without waiting on anything else); any
+  other words go to the card as a reply. A secret's Allow is marked
   `(confirm on your Mac)`: Infinitary then asks for Touch ID or your password
   there, and the bridge does not get around that.
 - **Nothing you send is lost.** After every reconnect, on waking from sleep

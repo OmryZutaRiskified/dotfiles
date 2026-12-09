@@ -7,10 +7,11 @@
 // Three rules shape it. Every message the captain sends is answered: what the
 // socket missed (a sleeping Mac, a dropped connection) is read back from the
 // direct message's history after each reconnect and every ten minutes. The
-// captain gets one short line at a time: anything else waits in a queue of
-// lines already rendered, and "next" posts the top one straight from memory,
-// with no command call and no first mate in between. And a word the first mate
-// must answer gets an instant "Sent": the answer joins the queue when it lands.
+// captain gets one message at a time, each whole: what it is about, all of it,
+// and what to reply. Anything else waits in a queue of messages already
+// rendered, and "next" posts the top one straight from memory, with no command
+// call and no first mate in between. And a word the first mate must answer gets
+// an instant "Sent": the answer joins the queue when it lands.
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -31,7 +32,7 @@ const BLOCK_CHARS = 3000;
 const MAX_BLOCKS = 50;
 // Well under Slack's 50-block and per-message limits; the rest stays on the Mac.
 const MAX_CHARS = 12000;
-const TRUNCATED_NOTE = "\n\n_The rest of this card is on your Mac._";
+const TRUNCATED_NOTE = "\n\n_The rest is on your Mac._";
 
 /** Splits words into section-block texts of at most 3,000 characters, cutting at line breaks where it can. */
 export function blocksOf(words: string): string[] {
@@ -56,7 +57,7 @@ export function blocksOf(words: string): string[] {
   return out;
 }
 
-export type Choice = { id: string; label: string };
+export type Choice = { id: string; label: string; recommended?: boolean };
 
 const LINE_CHARS = 160;
 
@@ -67,18 +68,50 @@ const confirmedOnMac = (choice: Choice) => /^allow-/.test(choice.id);
 const FIRST_MATE = "your first mate";
 
 /**
- * One sentence per card: the task key, then what it needs, then a decision's choices as numbered short labels.
- * The first mate's own cards name no sender: the captain asked for only the words.
+ * A card as one message: the task key and what it needs on the first line, then the card's own words, then a
+ * decision's choices as numbered short labels. The first mate's own cards name no sender: the captain asked for
+ * only the words.
  */
-export function cardText(card: { title: string; from?: string }, choices: Choice[] = []): string {
+export function cardText(card: { title: string; from?: string }, choices: Choice[] = [], body = ""): string {
   const from = (card.from ?? "").replace(/\*/g, "").trim() || "Card";
   let need = card.title.replace(/\s+/g, " ").trim();
   if (need.length > LINE_CHARS) need = `${need.slice(0, LINE_CHARS - 1).trimEnd()}...`;
+  const head = from.toLowerCase() === FIRST_MATE ? need : `*${from}*: ${need}`;
   const lines = choices.map(
-    (c, i) => `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}${confirmedOnMac(c) ? " (confirm on your Mac)" : ""}`,
+    (c, i) =>
+      `${i + 1}. ${c.label.replace(/\s+/g, " ").trim()}${c.recommended ? " (recommended)" : ""}${confirmedOnMac(c) ? " (confirm on your Mac)" : ""}`,
   );
-  return [from.toLowerCase() === FIRST_MATE ? need : `*${from}*: ${need}`, ...lines].join("\n");
+  const words = body.trim();
+  return [words ? `${head}\n${words}` : head, ...(lines.length > 0 ? [lines.join("\n")] : [])].join("\n\n");
 }
+
+const ASKED_CHARS = 80;
+
+/** A whole answer of the first mate's, under a line naming the captain's words it answers. */
+export function answerText(asked: string | undefined, words: string): string {
+  let about = (asked ?? "").replace(/\s+/g, " ").trim();
+  if (about.length > ASKED_CHARS) about = `${about.slice(0, ASKED_CHARS - 3).trimEnd()}...`;
+  const head = about ? `_Your first mate's answer to "${about}":_` : "_Your first mate's answer:_";
+  return `${head}\n${words.replace(/\*\*/g, "*").trim() || "Okay."}`;
+}
+
+/**
+ * The last line of every message served from the queue: exactly what the captain can send back, and how many
+ * more messages wait. Words in a card's Slack thread go to that card; words in the direct message go to the
+ * first mate.
+ */
+export function replyLine(to: "card" | "first mate", choices: Choice[] = [], more = 0): string {
+  const what =
+    to === "first mate"
+      ? "Reply with words for your first mate"
+      : choices.length > 0
+        ? "Reply in this thread with a number to choose or with words for the card"
+        : "Reply in this thread with words for the card";
+  return `_${what}${more > 0 ? `, or k for the next message (${more} waiting)` : ""}._`;
+}
+
+/** Who wrote a line in a card's thread, in the captain's words, by the app's name for the writer. */
+const WROTE: Record<string, string> = { crewmate: "the crewmate", firstmate: "your first mate", host: "Infinitary" };
 
 /** Maps a captain's reply to a choice by its number, label or button id; undefined when it names none. */
 export function choiceOf(reply: string, choices: Choice[]): Choice | undefined {
@@ -194,9 +227,10 @@ export type Heard = {
 };
 
 /**
- * A line ready to post, held until the captain says next. A decision is a card with choices; an update is a note
- * or a card author's thread line; an answer is a sentence of the first mate's. `card` names the card it belongs to:
- * a line with `thread` goes in that card's thread, any other posts the card itself.
+ * A message ready to post, held until the captain says next. A decision is a card with choices; an update is a
+ * note or a card author's thread line; an answer is a whole answer of the first mate's. `card` names the card it
+ * belongs to: a line with `thread` goes in that card's thread, any other posts the card itself. The Reply line,
+ * and for a thread line the card's own first line, are added when it is posted.
  */
 export type Line = {
   kind: "answer" | "decision" | "update";
@@ -206,6 +240,8 @@ export type Line = {
   choices?: Choice[];
   /** How many lines the card's thread held when the line was rendered: later ones follow the card to Slack. */
   threadLines?: number;
+  /** Who wrote a thread line, in words. */
+  from?: string;
 };
 
 /** What "next" brings first: answers to the captain, then decisions, then updates; the oldest first within each. */
@@ -479,7 +515,7 @@ export class Bridge {
     if (card) {
       item = { ts, text, card, thread: event.thread_ts, hash: state.cards[card]?.hash };
     } else {
-      // New words end the answer before them: its unsent sentences are stale.
+      // New words end the answer before them: still unread, it is stale.
       state.outbox = state.outbox.filter((line) => line.kind !== "answer");
       item = { ts, text };
       state.waiting = true;
@@ -729,7 +765,7 @@ export class Bridge {
       if (by?.reply) {
         // One reply can answer several messages: Slack gets it once. A plain okay is a fine answer.
         if (isNewer(by, this.state.told)) {
-          this.addAnswer(sentencesOf(by.reply.words ?? by.reply.text));
+          this.addAnswer(answerText(by.you, by.reply.words ?? by.reply.text));
           this.state.told = { at: by.at, id: by.id };
         }
         await this.tell([item], `Answer ready, reply k (${this.state.outbox.length} waiting).`);
@@ -754,13 +790,10 @@ export class Bridge {
     this.save();
   }
 
-  /** Queues an answer's sentences ahead of other lines; the unsent rest of an earlier answer is stale. */
-  private addAnswer(sentences: string[]) {
+  /** Queues a whole answer ahead of other lines, in place of an earlier answer still unread. */
+  private addAnswer(text: string) {
     const { state } = this;
-    state.outbox = [
-      ...state.outbox.filter((line) => line.kind !== "answer"),
-      ...(sentences.length > 0 ? sentences : ["Okay."]).map((text): Line => ({ kind: "answer", text })),
-    ];
+    state.outbox = [...state.outbox.filter((line) => line.kind !== "answer"), { kind: "answer", text }];
     this.save();
   }
 
@@ -815,7 +848,7 @@ export class Bridge {
       const was = state.waiting;
       state.waiting = true;
       try {
-        const sent = await this.send(line.text, line.thread ? entry?.ts : undefined, left);
+        const sent = await this.send(this.rendered(line, entry, left), line.thread ? entry?.ts : undefined, 0);
         if (line.card && !line.thread)
           state.cards[line.card] = { ts: sent.ts, hash: line.text, threadLines: line.threadLines ?? 0, choices: line.choices ?? [] };
       } catch (e) {
@@ -830,13 +863,30 @@ export class Bridge {
     }
   }
 
+  /**
+   * A queued line as the captain reads it: what it is about first, then all of it, then the Reply line. A thread
+   * line is posted in its card's thread, so it carries the card's own first line: alone in a phone's thread view,
+   * it still says which card it belongs to.
+   */
+  private rendered(line: Line, entry: CardEntry | undefined, left: number): string {
+    if (line.thread) {
+      const head = (entry?.hash ?? "").split("\n")[0];
+      const from = line.from ? `_From ${line.from}:_\n` : "";
+      return `${head}\n${from}${line.text}\n\n${replyLine("card", entry?.choices, left)}`;
+    }
+    if (line.card) return `${line.text}\n\n${replyLine("card", line.choices, left)}`;
+    return `${line.text}\n\n${replyLine("first mate", [], left)}`;
+  }
+
   private async openCards(): Promise<CardRow[]> {
     return ((await this.o.axi(["card", "list"])) as { cards?: CardRow[] }).cards ?? [];
   }
 
-  private async choicesOf(id: string): Promise<Choice[]> {
-    const shown = (await this.o.axi(["card", "show", id])) as { actions?: Choice[] };
-    return (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label }));
+  /** A card's choices and its whole words, as the app's command shows them. */
+  private async shownOf(id: string): Promise<{ choices: Choice[]; body: string }> {
+    const shown = (await this.o.axi(["card", "show", id, "--full"])) as { actions?: Choice[]; body?: string };
+    const choices = (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label, ...(a.recommended ? { recommended: true } : {}) }));
+    return { choices, body: shown.body ?? "" };
   }
 
   private async threadOf(id: string): Promise<{ who: string; text: string }[]> {
@@ -876,11 +926,11 @@ export class Bridge {
       const known = state.cards[row.id];
       if (!known) {
         // Lines already in the card's thread are part of what the card says now; only later ones follow it to Slack.
-        const choices = await this.choicesOf(row.id);
+        const { choices, body } = await this.shownOf(row.id);
         const threadLines = (await this.threadOf(row.id)).length;
         const ready: Line = {
           kind: choices.length > 0 ? "decision" : "update",
-          text: cardText(row, choices),
+          text: cardText(row, choices, body),
           card: row.id,
           choices,
           threadLines,
@@ -892,16 +942,17 @@ export class Bridge {
         this.save();
         continue;
       }
-      const choices = await this.choicesOf(row.id);
-      const text = cardText(row, choices);
+      const { choices, body } = await this.shownOf(row.id);
+      const text = cardText(row, choices, body);
       if (known.hash !== text) {
-        await this.edit(known.ts, text);
+        await this.edit(known.ts, `${text}\n\n${replyLine("card", choices)}`);
         known.hash = text;
         known.choices = choices;
       }
       const lines = await this.threadOf(row.id);
       for (const line of lines.slice(known.threadLines)) {
-        if (line.who !== "captain") state.outbox.push({ kind: "update", card: row.id, thread: true, text: line.text });
+        if (line.who !== "captain")
+          state.outbox.push({ kind: "update", card: row.id, thread: true, text: line.text, ...(WROTE[line.who] ? { from: WROTE[line.who] } : {}) });
         known.threadLines++;
       }
       this.save();
