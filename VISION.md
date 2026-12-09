@@ -57,4 +57,4 @@ Keep this list current; it is the checklist for every upstream merge.
 | User / identity | Kun's | `omry.zuta`, my name and work email | Personal identity. |
 | `cc` / `co` aliases | present | removed | Skip permission prompts; not wanted on a work machine. |
 | `~/.claude/settings.json` | symlinked to repo | repo settings deep-merged into the existing file | IT writes telemetry (with a token) and hooks into it; a symlink would wipe them. |
-| `home/AGENTS.md` | Kun's agent policy | my own | Personal agent policy. |
+| `home/AGENTS.md` | Kun's agent policy | my own, shorter | Drops Kun's three rules on dev cost, pixel perfection and fixing unrelated lint and flakes for "ship the 20% first, note unrelated issues"; adds reply style, CLI over MCP and when to ask. Keeps his other rules. Work rules (ticket prefix, default epic, prod names) live in untracked `~/.claude/rules/riskified.md`, since this repo is public. |
