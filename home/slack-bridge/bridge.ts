@@ -186,6 +186,113 @@ export function acceptsEvent(event: SlackEvent, teamId: string | undefined, who:
   );
 }
 
+// ---- voice lane ----
+
+/**
+ * The phone shortcut posts the captain's spoken words with the bot's own key, behind this mark. Slack hands a
+ * message back with the unicode character as posted, or as its :shortcode: when it was typed in a client.
+ */
+const VOICE_MARK = /^(?:\u{1F399}️?|:studio_microphone:)\s*/u;
+/** Put before spoken words when answers should be short; the first mate reads it as part of the captain's words. */
+export const SHORT_PREFIX = "(Spoken from the car: answer in two or three plain sentences.)";
+/** A spoken answer longer than this is cut at a sentence; the whole answer waits in the queue. */
+const SPOKEN_CHARS = 1200;
+const REST_IN_SLACK = "The rest is in Slack.";
+/** A choice said by number is pressed only by a yes this soon after the read-back. */
+const CONFIRM_MS = 2 * 60 * 1000;
+/** A number or label counts for the decision served by voice only this long after it was read out. */
+const SERVED_MS = 10 * 60 * 1000;
+
+/** The words after the voice mark, or undefined when the text is not a voice message. */
+export function voiceWords(text: string | undefined): string | undefined {
+  if (typeof text !== "string" || !VOICE_MARK.test(text)) return undefined;
+  return text.replace(VOICE_MARK, "").trim();
+}
+
+/**
+ * A voice message: a root message from a bot in a direct message, starting with the mark. Whether the bot is this
+ * bridge's own and the channel the captain's own is settled by the bridge, which knows them.
+ */
+export function isVoiceEvent(event: SlackEvent, teamId: string | undefined, who: Who): boolean {
+  return (
+    event.type === "message" &&
+    event.channel_type === "im" &&
+    (!event.subtype || event.subtype === "bot_message") &&
+    !!event.bot_id &&
+    (teamId ?? event.team) === who.teamId &&
+    (!event.thread_ts || event.thread_ts === event.ts) &&
+    !!voiceWords(event.text)
+  );
+}
+
+const NUMBER_WORDS: Record<string, string> = {
+  one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9",
+};
+const SAID = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const said = (n: number) => SAID[n] ?? String(n);
+
+/** Dictated words as a command: lower case, no closing punctuation, "two" as 2. */
+function commandOf(words: string): string {
+  const word = words.trim().toLowerCase().replace(/[.,!?]+$/, "");
+  return NUMBER_WORDS[word] ?? word;
+}
+
+/** Words Siri can read aloud: no markdown, links, code, emoji or mentions, each line ending as a sentence. */
+export function speakable(text: string): string {
+  const lines = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/<(?:https?:|mailto:)[^>]*>|https?:\/\/\S+/g, " ")
+    .replace(/<[@#!][^>]*>|@(?:here|channel|everyone)\b/g, " ")
+    .replace(/\p{Extended_Pictographic}|️|‍/gu, "")
+    .replace(/:[a-z_][a-z0-9_+-]*:/g, " ")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
+    .replace(/[|>]/g, " ")
+    // Emphasis marks wrap words; one inside a word (snake_case) is part of it.
+    .replace(/(^|\s)[*_~]+|[*_~]+(?=\s|$|[.,:;!?])/g, "$1")
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .map((line) => (/[.!?:;]$/.test(line) ? line : `${line}.`));
+  return lines.join(" ");
+}
+
+/** One short phrase to say inside a sentence: speakable, without its closing mark. */
+const bare = (text: string) => speakable(text).replace(/[.?!:;]+$/, "");
+
+/** Speakable words cut at a sentence once past the spoken length; `cut` says the rest stays in Slack. */
+export function spokenOf(words: string): { text: string; cut: boolean } {
+  const all = speakable(words) || "Okay.";
+  if (all.length <= SPOKEN_CHARS) return { text: all, cut: false };
+  let text = "";
+  for (const sentence of all.split(/(?<=[.!?])\s+/)) {
+    if (text && `${text} ${sentence}`.length > SPOKEN_CHARS) break;
+    text = text ? `${text} ${sentence}` : sentence;
+  }
+  if (text.length > SPOKEN_CHARS) {
+    const at = text.lastIndexOf(" ", SPOKEN_CHARS);
+    text = text.slice(0, at > 0 ? at : SPOKEN_CHARS).trimEnd();
+  }
+  return { text: `${text} ${REST_IN_SLACK}`, cut: true };
+}
+
+/** A queued line as it is read aloud: its words, then how to decide when it has choices. */
+export function voiceLine(line: Line, head = ""): string {
+  const choices = line.choices ?? [];
+  let words = line.text;
+  if (line.thread) words = `${head ? `${head}\n` : ""}${line.from ? `From ${line.from}:\n` : ""}${words}`;
+  if (choices.length > 0) words = words.split("\n").filter((l) => !/^\d+\. /.test(l)).join("\n");
+  const { text } = spokenOf(words);
+  if (choices.length === 0) return text;
+  const say = choices.map(
+    (c, i) =>
+      `${said(i + 1)} for ${bare(c.label)}${c.recommended ? ", which I recommend" : ""}${confirmedOnMac(c) ? ", confirmed on your Mac" : ""}`,
+  );
+  return `${text} Say ${say.join(", ")}.`;
+}
+
 /** Finds the first object holding `key`, however the command wraps its JSON. */
 export function findKey(value: unknown, key: string): unknown {
   if (value && typeof value === "object") {
@@ -224,6 +331,14 @@ export type Heard = {
   alarmed?: boolean;
   /** Why the app last did not take it. */
   why?: string;
+  /** Spoken by voice: its answer is posted at once in its own thread (`thread`), never queued. */
+  voice?: boolean;
+};
+
+/** What the voice lane remembers between messages: the decision just read out, and a choice waiting for its yes. */
+export type VoiceMemory = {
+  served?: { card: string; at: number };
+  pending?: { card: string; choice: string; label: string; hash: string; at: number };
 };
 
 /**
@@ -271,6 +386,7 @@ export type State = {
   waiting?: boolean;
   /** The newest conversation round whose reply Slack got: a reply that answers several messages goes out once. */
   told?: { at: number; id: string };
+  voice?: VoiceMemory;
 };
 
 export function loadState(file: string): State {
@@ -385,6 +501,8 @@ export type Options = {
   replyGiveUpMs?: number;
   /** Told whether a fresh message waits on the first mate: a sleeping computer cannot answer it. */
   awake?: (owed: boolean) => void;
+  /** The voice lane's two picks: short spoken answers (default), and deciding cards by number with a read-back (default). */
+  voice?: { short?: boolean; decide?: boolean };
 };
 
 type CardRow = { id: string; title: string; from?: string };
@@ -459,6 +577,9 @@ export class Bridge {
     await this.lane;
   }
 
+  /** The line the last `deliver` posted, with its card's entry, for the voice lane to read aloud. */
+  private delivered?: { line: Line; entry?: CardEntry };
+
   /** True once after a sweep found a message a live connection should have delivered. */
   takeStale(): boolean {
     const was = this.stale;
@@ -471,6 +592,7 @@ export class Bridge {
    * serve lane at once; only the call to the first mate waits in the chain.
    */
   handleEvent(event: SlackEvent, teamId?: string) {
+    if (isVoiceEvent(event, teamId, this.o.who)) return this.voiceEvent(event);
     if (!acceptsEvent(event, teamId, this.o.who)) {
       this.o.log(`ignored an event: type=${event.type} subtype=${event.subtype ?? ""}`);
       return Promise.resolve();
@@ -488,19 +610,164 @@ export class Bridge {
     if (heard) await this.react(heard, Date.now());
   }
 
-  /** Takes a message in, with no waiting: saved before anything is sent, so a failure still knows the captain asked. */
-  private hear(event: SlackEvent): { item?: Heard; goAhead: boolean; choice: boolean; thread?: string } | undefined {
+  /** Notes a message as taken in, once: false when it was already heard or predates the bridge. */
+  private admit(event: SlackEvent): boolean {
     const ts = event.ts as string;
     const { state } = this;
     if (state.taken.includes(ts) || (state.floor !== undefined && Number(ts) <= Number(state.floor))) {
       this.o.log(`already heard ${ts}, or it is older than where the bridge began`);
-      return undefined;
+      return false;
     }
     state.taken.push(ts);
     if (state.taken.length > 300) state.taken.shift();
     if (state.heard === undefined || Number(ts) > Number(state.heard)) state.heard = ts;
     state.floor ??= ts;
     state.channel = event.channel as string;
+    return true;
+  }
+
+  /** The sweep's way in for a voice message. */
+  private async takeVoice(event: SlackEvent) {
+    await this.voiceHeard(event, true);
+  }
+
+  private botId?: { botId?: string; userId?: string };
+
+  /** Who this bridge's bot is, from Slack; asked once. Undefined when Slack will not say, so no voice is trusted. */
+  private async botIdentity() {
+    if (!this.botId) {
+      try {
+        const me = await this.o.web("auth.test", {});
+        this.botId = { botId: me.bot_id as string | undefined, userId: me.user_id as string | undefined };
+      } catch (e) {
+        this.o.log(`could not tell which bot this is: ${redact(String((e as Error).message ?? e))}`);
+      }
+    }
+    return this.botId;
+  }
+
+  /** A voice message counts only from this bridge's own bot, in the captain's own direct message. */
+  private async fromOwnBot(event: SlackEvent): Promise<boolean> {
+    const me = await this.botIdentity();
+    if (!me || !(event.bot_id === me.botId || (me.userId !== undefined && event.user === me.userId))) return false;
+    try {
+      return event.channel === (this.state.channel ?? (await this.openChannel()));
+    } catch {
+      return false;
+    }
+  }
+
+  /** A voice message from the socket: the same intake as typed words, answered in its own thread. */
+  private async voiceEvent(event: SlackEvent) {
+    if (!(await this.fromOwnBot(event))) {
+      this.o.log("ignored a message that looked like voice but is not from this bot's direct message");
+      return;
+    }
+    await this.voiceHeard(event);
+  }
+
+  /** What the captain said by voice, decided at once; what needs Slack or the first mate then runs on its lane. */
+  private async voiceHeard(event: SlackEvent, fromSweep = false) {
+    if (!this.admit(event)) return;
+    const { state } = this;
+    const ts = event.ts as string;
+    const words = plain(voiceWords(event.text) ?? "").trim();
+    const word = commandOf(words);
+    const now = Date.now();
+    this.o.log(`voice heard ${ts}`);
+    const memory = (state.voice ??= {});
+    // Anything said after a read-back ends it; only a yes in time acts on it.
+    const pending = memory.pending;
+    delete memory.pending;
+    let job: (() => Promise<void>) | undefined;
+    if (word === "bye" || word === "goodbye") {
+      job = () => this.speak(ts, "Goodbye.");
+    } else if (pending && word === "yes") {
+      job =
+        now - pending.at > CONFIRM_MS
+          ? () => this.speak(ts, "That took too long, so I did not press it. Say next to hear it again.")
+          : () => this.voicePress(ts, pending);
+    } else if (pending && /^(no|cancel|stop)$/.test(word)) {
+      job = () => this.speak(ts, "Cancelled.");
+    } else if (isGoAhead(word)) {
+      job = () => this.voiceNext(ts, now);
+    } else {
+      const entry = memory.served ? state.cards[memory.served.card] : undefined;
+      const choice = entry && !entry.closed && memory.served && now - memory.served.at <= SERVED_MS ? choiceOf(word, entry.choices ?? []) : undefined;
+      if (entry && choice) {
+        const n = (entry.choices ?? []).indexOf(choice) + 1;
+        if (this.o.voice?.decide === false) {
+          job = () => this.speak(ts, "Decide that one on a screen.");
+        } else if (confirmedOnMac(choice)) {
+          job = () => this.speak(ts, "That one is confirmed on your Mac, so decide it there.");
+        } else {
+          memory.pending = { card: memory.served!.card, choice: choice.id, label: choice.label, hash: entry.hash, at: now };
+          const card = bare(entry.hash.split("\n")[0] ?? "");
+          job = () => this.speak(ts, `Choose ${said(n)}, ${bare(choice.label)}, on ${card}? Say yes.`);
+        }
+      }
+    }
+    if (!job) {
+      // Words for the first mate. New words end the answer before them: still unread, it is stale.
+      const prefix = this.o.voice?.short === false ? "" : `${SHORT_PREFIX} `;
+      state.outbox = state.outbox.filter((line) => line.kind !== "answer");
+      state.inbox.push({ ts, text: `${prefix}${words}`, thread: ts, voice: true });
+      state.waiting = true;
+      this.save();
+      // The sweep runs inside the chain and passes on what it took in itself.
+      if (!fromSweep) await this.queue(() => this.work());
+      return;
+    }
+    this.save();
+    await this.onLane(job);
+  }
+
+  /** Posts speakable words in a voice message's thread: plain text, no blocks, nothing queued. */
+  private async speak(thread: string, words: string) {
+    const channel = this.state.channel ?? (await this.openChannel());
+    await this.o.web("chat.postMessage", { channel, text: words.replace(VOICE_MARK, "").slice(0, 3000), thread_ts: thread });
+  }
+
+  /** "next" by voice: the top waiting line is posted whole as usual, and read aloud in the thread. */
+  private async voiceNext(thread: string, since: number) {
+    this.state.waiting = false;
+    this.delivered = undefined;
+    if (!(await this.deliver()) || !this.delivered) {
+      await this.speak(thread, "Nothing waiting.");
+      this.o.log(`voice served next in ${Date.now() - since} ms`);
+      return;
+    }
+    const { line, entry } = this.delivered;
+    const left = this.state.outbox.length;
+    const memory = (this.state.voice ??= {});
+    if (line.card && !line.thread && (line.choices?.length ?? 0) > 0) memory.served = { card: line.card, at: Date.now() };
+    else delete memory.served;
+    const head = (entry?.hash ?? "").split("\n")[0];
+    await this.speak(thread, `${voiceLine(line, head)}${left > 0 ? ` ${left} more waiting.` : ""}`);
+    this.o.log(`voice served next in ${Date.now() - since} ms`);
+  }
+
+  /** The yes that presses a read-back choice, if its card is still the one that was read. */
+  private async voicePress(thread: string, p: NonNullable<VoiceMemory["pending"]>) {
+    const entry = this.state.cards[p.card];
+    if (!entry || entry.closed) return this.speak(thread, "That card is closed.");
+    if (entry.hash !== p.hash) return this.speak(thread, "That card changed, so I did not press it. Decide it on a screen.");
+    try {
+      await this.o.axi(["card", "act", p.card, p.choice]);
+    } catch (e) {
+      const why = redact(String((e as Error).message ?? e));
+      this.o.log(`could not press a voice choice: ${why}`);
+      return this.speak(thread, `Infinitary did not take that choice: ${bare(reasonOf(why))}. Open the card on your Mac.`);
+    }
+    this.o.log(`voice pressed a choice for ${thread}`);
+    await this.speak(thread, `Done. Chose ${bare(p.label)}.`);
+  }
+
+  /** Takes a message in, with no waiting: saved before anything is sent, so a failure still knows the captain asked. */
+  private hear(event: SlackEvent): { item?: Heard; goAhead: boolean; choice: boolean; thread?: string } | undefined {
+    const ts = event.ts as string;
+    const { state } = this;
+    if (!this.admit(event)) return undefined;
     const text = plain(event.text as string).trim();
     const card = event.thread_ts
       ? Object.entries(state.cards).find(([, c]) => c.ts === event.thread_ts)?.[0]
@@ -599,23 +866,23 @@ export class Bridge {
       const tooOld = Date.now() - Number(item.ts) * 1000 > KEEP_TRYING_MS;
       if (/No open card/.test(why)) {
         this.drop(item);
-        await this.send(CARD_CLOSED, item.thread);
+        await this.tellItem(item, CARD_CLOSED);
         return true;
       }
       if (/code: REFUSED/.test(why)) {
         // The app's own answer: asking again repeats it, and a later success would act on stale words.
         this.drop(item);
-        await this.send(`Infinitary did not take that choice: ${reasonOf(why)} Open the card on your Mac.`, item.thread);
+        await this.tellItem(item, `Infinitary did not take that choice: ${reasonOf(why)} Open the card on your Mac.`);
         return true;
       }
       if (/VALIDATION_ERROR/.test(why) || tooOld) {
         this.drop(item);
-        await this.send("I could not pass that message on.", item.thread);
+        await this.tellItem(item, "I could not pass that message on.");
         return true;
       }
       if (!this.toldUnreachable && /NO_CHANNEL|could not reach|timed out|ETIMEDOUT/i.test(why)) {
         this.toldUnreachable = true;
-        await this.send("I cannot reach your first mate right now. I will pass your message on when I can.", item.thread);
+        await this.tellItem(item, "I cannot reach your first mate right now. I will pass your message on when I can.");
       }
       return false;
     } finally {
@@ -632,6 +899,11 @@ export class Bridge {
     const why = stuck.why ?? "the first mate has not taken it yet";
     this.o.log(`stalled: ${stuck.ts} has waited over ${STALL_MS / 60_000} minutes: ${why}`);
     await this.send(`Your message "${stuck.text.slice(0, 60)}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`);
+  }
+
+  /** Says a failure where its words came from: a voice message's thread (spoken), or the card's thread or the direct message. */
+  private tellItem(item: Heard, words: string) {
+    return item.voice ? this.speak(item.thread as string, words) : this.send(words, item.thread);
   }
 
   private drop(item: Heard) {
@@ -764,26 +1036,47 @@ export class Bridge {
           .findLast((r) => r.reply && !kept(r.reply) && (r === round || !r.reply.withdrawn));
       if (by?.reply) {
         // One reply can answer several messages: Slack gets it once. A plain okay is a fine answer.
-        if (isNewer(by, this.state.told)) {
-          this.addAnswer(answerText(by.you, by.reply.words ?? by.reply.text));
-          this.state.told = { at: by.at, id: by.id };
+        const words = by.reply.words ?? by.reply.text;
+        const fresh = isNewer(by, this.state.told);
+        // The spoken prefix is not words the captain wrote.
+        const asked = by.you?.replace(`${SHORT_PREFIX} `, "");
+        if (item.voice) {
+          // The thread is the answer for a voice message; only what Siri cannot say whole is queued for next.
+          const spoken = spokenOf(words);
+          if (fresh && spoken.cut) {
+            this.addAnswer(answerText(asked, words));
+            this.state.waiting = true;
+          }
+          await this.speak(item.thread as string, spoken.text);
+        } else if (fresh) {
+          this.addAnswer(answerText(asked, words));
         }
-        await this.tell([item], `Answer ready, reply k (${this.state.outbox.length} waiting).`);
+        if (fresh) this.state.told = { at: by.at, id: by.id };
+        if (!item.voice) await this.tell([item], `Answer ready, reply k (${this.state.outbox.length} waiting).`);
         this.drop(item);
         this.o.log(
-          by === round
-            ? `answered ${item.ts} after ${Math.round(age / 1000)} s`
-            : `answered ${item.ts} by the reply to a later message`,
+          by !== round
+            ? `answered ${item.ts} by the reply to a later message`
+            : item.voice
+              ? `voice answered after ${Math.round(age / 1000)} s`
+              : `answered ${item.ts} after ${Math.round(age / 1000)} s`,
         );
       } else if (age > (kept(reply) ? KEEP_TRYING_MS : (this.o.replyGiveUpMs ?? GIVE_UP_MS))) {
         // One line for a burst nobody answered, not one per message.
-        if (this.state.inbox.filter((one) => one.said !== undefined).length === 1)
+        if (item.voice) await this.speak(item.thread as string, "Your first mate has not answered that yet. Ask again in a bit.");
+        else if (this.state.inbox.filter((one) => one.said !== undefined).length === 1)
           await this.send("Your first mate has not answered that yet. Ask again in a bit.");
         this.drop(item);
         this.o.log(`gave up on ${item.ts}`);
+      } else if (item.voice) {
+        // The shortcut says "Still working" itself; a paused first mate is the one thing worth telling the driver.
+        if (kept(reply) && !item.nudged) {
+          item.nudged = true;
+          await this.speak(item.thread as string, "Your first mate is paused. The answer will be in Slack when it is back.");
+        }
       } else if (!waiting.some((one) => one.nudged) && (reply || age > (this.o.nudgeMs ?? 45 * 1000))) {
         // One sign of life for a burst, not one per message.
-        await this.tell(waiting, (reply ? sentencesOf(reply.text)[0] : undefined) ?? "Working on it.");
+        await this.tell(waiting.filter((one) => !one.voice), (reply ? sentencesOf(reply.text)[0] : undefined) ?? "Working on it.");
         item.nudged = true;
       }
     }
@@ -859,6 +1152,7 @@ export class Bridge {
       }
       this.save();
       this.o.log(`sent a waiting line, ${left} left`);
+      this.delivered = { line, entry: line.card ? state.cards[line.card] : undefined };
       return true;
     }
   }
@@ -898,6 +1192,8 @@ export class Bridge {
   }
 
   private async post(channel: string, words: string, threadTs?: string) {
+    // A line of the bridge's own must never read as the captain's voice, whatever a card or answer begins with.
+    words = words.replace(VOICE_MARK, "");
     return this.o.web("chat.postMessage", {
       channel,
       text: words.slice(0, 3000),
@@ -909,6 +1205,7 @@ export class Bridge {
   /** Rewrites a line already in Slack, which tells the captain nothing new and so needs no reply. */
   private async edit(ts: string, words: string) {
     const channel = this.state.channel ?? (await this.openChannel());
+    words = words.replace(VOICE_MARK, "");
     await this.o.web("chat.update", { channel, ts, text: words.slice(0, 3000), blocks: this.blocks(words) });
   }
 
@@ -1006,16 +1303,23 @@ export class Bridge {
         this.o.log(`could not read a card's thread: ${redact(String((e as Error).message ?? e))}`);
       }
     }
-    const missed = found
+    const unseen = found
       .map((m) => ({ ...m, type: "message", channel_type: "im", channel }))
-      .filter((m) => acceptsEvent(m, this.o.who.teamId, this.o.who) && !state.taken.includes(m.ts as string))
-      .filter((m) => Number(m.ts) > Number(state.floor ?? 0))
+      .filter((m) => !state.taken.includes(m.ts as string) && Number(m.ts) > Number(state.floor ?? 0))
       .sort((a, b) => Number(a.ts) - Number(b.ts));
+    const missed: SlackEvent[] = [];
+    for (const m of unseen) {
+      if (acceptsEvent(m, this.o.who.teamId, this.o.who)) missed.push(m);
+      else if (isVoiceEvent(m, this.o.who.teamId, this.o.who) && (await this.fromOwnBot(m))) missed.push(m);
+    }
     if (missed.length > 0) {
       this.o.log(`sweep found ${missed.length} missed`);
       if (!afterConnect && missed.some((m) => Date.now() / 1000 - Number(m.ts) > STALE_AFTER_S)) this.stale = true;
     }
-    for (const message of missed) await this.take(message);
+    for (const message of missed) {
+      if (isVoiceEvent(message, this.o.who.teamId, this.o.who)) await this.takeVoice(message);
+      else await this.take(message);
+    }
     await this.work();
   }
 
@@ -1177,7 +1481,7 @@ export async function main() {
     console.error(`Missing ${configFile}; see home/slack-bridge/README.md`);
     process.exit(78);
   }
-  const who = JSON.parse(readFileSync(configFile, "utf8")) as Who & { stayAwake?: boolean };
+  const who = JSON.parse(readFileSync(configFile, "utf8")) as Who & { stayAwake?: boolean; voice?: { short?: boolean; decide?: boolean } };
   const base = process.env.SLACK_API_BASE ?? "https://slack.com/api";
   const botToken = process.env.SLACK_BRIDGE_BOT_TOKEN ?? keychain("bot-token");
   const appToken = process.env.SLACK_BRIDGE_APP_TOKEN ?? keychain("app-token");
@@ -1194,6 +1498,7 @@ export async function main() {
     stateFile: join(home, "state.json"),
     log,
     awake: awakeBy("-is", log),
+    voice: who.voice,
   });
   let stop = false;
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => (stop = true));
