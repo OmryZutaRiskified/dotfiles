@@ -1415,3 +1415,17 @@ test("the bridge never posts a line that begins with the voice mark", async () =
   assert.ok(posts().length > 0);
   assert.ok(posts().every((text) => !text.startsWith("\u{1F399}")));
 });
+
+test("a voice message stuck for minutes gets its alarm in its own thread, quoting its words and not the spoken prefix", async () => {
+  const mate = firstMate();
+  mate.unreachable = true;
+  const { bridge, calls } = rig(mate.axi);
+  const event = voice("what is waiting", { ts: slackTs(600) });
+  await bridge.handleEvent(event, "T1");
+  await bridge.retry();
+  await bridge.retry();
+  const alarms = threaded(calls).filter(([, text]) => /has not reached your first mate/.test(text));
+  assert.equal(alarms.length, 1);
+  assert.equal(alarms[0]?.[0], event.ts);
+  assert.match(alarms[0]?.[1] ?? "", /^Your message "what is waiting" has not reached/);
+});

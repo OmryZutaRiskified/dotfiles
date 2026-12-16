@@ -900,7 +900,9 @@ export class Bridge {
     const why = stuck.why ?? "the first mate has not taken it yet";
     this.o.log(`stalled: ${stuck.ts} has waited over ${STALL_MS / 60_000} minutes: ${why}`);
     const asked = stuck.text.replace(`${SHORT_PREFIX} `, "").slice(0, 60);
-    await this.tellItem(stuck, `Your message "${asked}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`);
+    const words = `Your message "${asked}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`;
+    // As ever, a typed message's alarm goes to the direct message, even when its words came in a card's thread.
+    await (stuck.voice ? this.speak(stuck.thread as string, words) : this.send(words));
   }
 
   /** Says a failure where its words came from: a voice message's thread (spoken), or the card's thread or the direct message. */
