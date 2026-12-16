@@ -24,6 +24,7 @@ in
     kubectl
     k9s
     argocd    # Argo CD CLI (nixpkgs 3.3.x, one minor from the 3.2.x staging server)
+    databricks-cli  # Databricks CLI, for read-only SQL warehouse monitoring (sign in with databricks auth login)
     terraform
     # firstmate (~/dev/firstmate) crew toolchain
     tmux
