@@ -15,7 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import {
-  Bridge, acceptsEvent, axiOf, blocksOf, cardText, plain, redact, sentencesOf, socketLoop, type Axi, type Web,
+  Bridge, SHORT_PREFIX, acceptsEvent, axiOf, blocksOf, cardText, isVoiceEvent, plain, redact, sentencesOf, socketLoop, speakable,
+  spokenOf, type Axi, type Web,
 } from "../home/slack-bridge/bridge.ts";
 
 const who = { teamId: "T1", memberId: "U1" };
@@ -58,6 +59,7 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
     // As the real wrapper fails when Slack answers with an error.
     if (method === "chat.postMessage" && slack.refusals > 0 && slack.refusals--) throw new Error("slack chat.postMessage: service_unavailable");
     calls.push({ method, body });
+    if (method === "auth.test") return { ok: true, bot_id: "B1", user_id: "UBOT" };
     if (method === "conversations.history") return { ok: true, messages: slack.history };
     if (method === "conversations.replies") {
       if (slack.unreadable.has(body.ts as string)) throw new Error("slack conversations.replies: thread_not_found");
@@ -1173,4 +1175,257 @@ test("a message stuck for minutes gets one line in Slack saying what holds it", 
   const alarms = posts().filter((text) => /has not reached your first mate/.test(text));
   assert.equal(alarms.length, 1);
   assert.match(alarms[0], /could not reach Infinitary/);
+});
+
+// ---- the voice lane (SCR-576: Siri over the Slack bridge; short answers, decide by number with a read-back) ----
+
+let spoke = 0;
+/** What the phone shortcut posts with the bot's key: a root message in the direct message behind the voice mark. */
+const voice = (text: string, extra: Record<string, unknown> = {}) => ({
+  ...dm, user: "UBOT", bot_id: "B1", text: `\u{1F399} ${text}`, ts: (Date.now() / 1000 + ++spoke).toFixed(6), ...extra,
+});
+/** Slack calls that were replies in a thread, as [thread, text]. */
+const threaded = (calls: { method: string; body: any }[]) =>
+  calls.filter((c) => c.method === "chat.postMessage" && c.body.thread_ts).map((c) => [c.body.thread_ts as string, c.body.text as string]);
+
+test("a voice message from the bot reaches the first mate as short-answer words, and its answer is posted plain in its thread, unqueued", async () => {
+  const mate = firstMate(() => "**Done.** See [the plan](https://x.test/p) and `run it` \u{1F389}\n- first\n- second");
+  const { bridge, calls, posts } = rig(mate.axi);
+  const event = voice("what is waiting");
+  await bridge.handleEvent(event, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["(Spoken from the car: answer in two or three plain sentences.) what is waiting"]);
+  assert.deepEqual(threaded(calls), [[event.ts, "Done. See the plan and run it. first. second."]]);
+  assert.equal(calls.find((c) => c.method === "chat.postMessage")?.body.blocks, undefined);
+  assert.deepEqual(posts(), ["Done. See the plan and run it. first. second."]);
+  assert.deepEqual(bridge.state.outbox, []);
+  assert.equal(calls.some((c) => c.method === "chat.update"), false);
+});
+
+test("with whole answers picked, voice words go to the first mate with no prefix", async () => {
+  const mate = firstMate();
+  const { bridge } = rig(mate.axi, { voice: { short: false } });
+  await bridge.handleEvent(voice("hello there"), "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.said, ["hello there"]);
+});
+
+test("bot messages that are not the captain's voice are ignored", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  const root = voice("hi");
+  await bridge.handleEvent({ ...root, text: "no mark here" }, "T1");
+  await bridge.handleEvent(voice("from another bot", { bot_id: "B2", user: "UOTHER" }), "T1");
+  await bridge.handleEvent(voice("from another channel", { channel: "D9" }), "T1");
+  await bridge.handleEvent(voice("in a thread", { thread_ts: "1.0" }), "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.asked, []);
+  assert.deepEqual(threaded(calls), []);
+  assert.equal(isVoiceEvent({ ...root, bot_id: undefined }, "T1", who), false);
+  assert.equal(isVoiceEvent({ ...root, text: "\u{1F399}" }, "T1", who), false);
+});
+
+test("an answer past 1,200 characters is cut at a sentence and ends with the rest in Slack, and waits whole for next", async () => {
+  const long = Array.from({ length: 60 }, (_, i) => `Sentence number ${i + 1} is here.`).join(" ");
+  const mate = firstMate((words) => (words.includes("another thing") ? "Short." : long));
+  const { bridge, calls } = rig(mate.axi);
+  const event = voice("tell me everything");
+  await bridge.handleEvent(event, "T1");
+  await bridge.idle();
+  const [[, spoken]] = threaded(calls) as [[string, string]];
+  assert.ok(spoken.length <= 1200 + " The rest is in Slack.".length);
+  assert.ok(spoken.endsWith("here. The rest is in Slack."));
+  assert.equal(bridge.state.outbox.length, 1);
+  assert.equal(bridge.state.outbox[0]?.kind, "answer");
+  assert.ok(bridge.state.outbox[0]?.text.endsWith(long));
+  // The driver's next question must not delete the answer the spoken one promised.
+  await bridge.handleEvent(voice("and another thing"), "T1");
+  await bridge.idle();
+  assert.ok(bridge.state.outbox.some((line) => line.kind === "answer" && line.text.endsWith(long)));
+});
+
+test("spoken words carry no markdown, links, code, emoji or mentions", () => {
+  assert.equal(
+    speakable("*Heads up* <@U1> and <https://a.test/x|a link> now\n```\ncode\n```\n1. first step\n# Title\n:tada: snake_case ok"),
+    "Heads up and now. first step. Title. snake_case ok.",
+  );
+  assert.deepEqual(spokenOf(""), { text: "Okay.", cut: false });
+});
+
+test("a voice message delivered twice is passed on once", async () => {
+  const mate = firstMate();
+  const { bridge } = rig(mate.axi);
+  const event = voice("only once");
+  await bridge.handleEvent(event, "T1");
+  await bridge.handleEvent(event, "T1");
+  await bridge.idle();
+  assert.equal(mate.said.length, 1);
+});
+
+test("bye ends in the thread without calling the first mate", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  const event = voice("Bye.");
+  await bridge.handleEvent(event, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.asked, []);
+  assert.deepEqual(threaded(calls), [[event.ts, "Goodbye."]]);
+});
+
+const voiceCard = (mate: ReturnType<typeof firstMate>, id = "c1", actions = [
+  { id: "approve", label: "Approve and build", recommended: true },
+  { id: "wait", label: "Wait" },
+]) => {
+  mate.cards.push({ id, kind: "decision", title: "Build the voice line?", from: "your first mate" });
+  mate.actions[id] = actions;
+};
+
+test("next reads the top line aloud in the thread with how to decide, and says when nothing waits", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  const none = voice("next");
+  await bridge.handleEvent(none, "T1");
+  assert.deepEqual(threaded(calls), [[none.ts, "Nothing waiting."]]);
+  voiceCard(mate);
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  const ask = voice("Next.");
+  await bridge.handleEvent(ask, "T1");
+  assert.deepEqual(threaded(calls).at(-1), [ask.ts, "Build the voice line? Say one for Approve and build, which I recommend, two for Wait."]);
+  assert.deepEqual(mate.said, []);
+});
+
+test("a number only reads the choice back; only yes within two minutes presses it, once", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  voiceCard(mate);
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("next"), "T1");
+  const pick = voice("one");
+  await bridge.handleEvent(pick, "T1");
+  assert.deepEqual(threaded(calls).at(-1), [pick.ts, "Choose one, Approve and build, on Build the voice line? Say yes."]);
+  assert.equal(pressed(mate), 0);
+  const yes = voice("Yes");
+  await bridge.handleEvent(yes, "T1");
+  await bridge.idle();
+  assert.deepEqual(mate.asked.filter((a) => a[1] === "act"), [["card", "act", "c1", "approve"]]);
+  assert.deepEqual(threaded(calls).at(-1), [yes.ts, "Done. Chose Approve and build."]);
+  await bridge.handleEvent(voice("yes"), "T1");
+  await bridge.idle();
+  assert.equal(pressed(mate), 1);
+});
+
+test("anything but yes after the read-back cancels it, and a late yes presses nothing", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  voiceCard(mate);
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("next"), "T1");
+  await bridge.handleEvent(voice("1"), "T1");
+  const no = voice("no");
+  await bridge.handleEvent(no, "T1");
+  assert.deepEqual(threaded(calls).at(-1), [no.ts, "Cancelled."]);
+  await bridge.handleEvent(voice("yes"), "T1");
+  await bridge.idle();
+  assert.equal(pressed(mate), 0);
+  assert.deepEqual(mate.said, [`${SHORT_PREFIX} yes`]);
+  await bridge.handleEvent(voice("2"), "T1");
+  (bridge.state.voice as any).pending.at -= 2 * 60 * 1000 + 1;
+  const late = voice("yes");
+  await bridge.handleEvent(late, "T1");
+  assert.match(threaded(calls).at(-1)?.[1] ?? "", /^That took too long/);
+  assert.equal(pressed(mate), 0);
+});
+
+test("a card that changed or closed after the read-back is never pressed", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  voiceCard(mate);
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("next"), "T1");
+  await bridge.handleEvent(voice("1"), "T1");
+  mate.cards[0]!.title = "A different question?";
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("yes"), "T1");
+  assert.match(threaded(calls).at(-1)?.[1] ?? "", /^That card changed/);
+  assert.equal(pressed(mate), 0);
+  mate.cards[0]!.title = "Build the voice line?";
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("1"), "T1");
+  mate.cards.length = 0;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("yes"), "T1");
+  assert.equal(threaded(calls).at(-1)?.[1], "That card is closed.");
+  assert.equal(pressed(mate), 0);
+});
+
+test("a secret's allow choice is never decided by voice, and with deciding off no number presses", async () => {
+  const mate = firstMate();
+  const { bridge, calls } = rig(mate.axi);
+  voiceCard(mate, "s1", [{ id: "allow-once:1", label: "Allow once" }, { id: "deny", label: "Deny" }]);
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  const next1 = voice("next");
+  await bridge.handleEvent(next1, "T1");
+  assert.match(threaded(calls).at(-1)?.[1] ?? "", /one for Allow once, confirmed on your Mac, two for Deny\.$/);
+  await bridge.handleEvent(voice("1"), "T1");
+  assert.equal(threaded(calls).at(-1)?.[1], "That one is confirmed on your Mac, so decide it there.");
+  await bridge.handleEvent(voice("1"), "T1");
+  await bridge.handleEvent(voice("yes"), "T1");
+  assert.equal(pressed(mate), 0);
+
+  const off = firstMate();
+  const second = rig(off.axi, { voice: { decide: false } });
+  voiceCard(off);
+  second.bridge.state.waiting = true;
+  await second.bridge.syncCards();
+  await second.bridge.handleEvent(voice("next"), "T1");
+  await second.bridge.handleEvent(voice("1"), "T1");
+  assert.equal(threaded(second.calls).at(-1)?.[1], "Decide that one on a screen.");
+  await second.bridge.handleEvent(voice("yes"), "T1");
+  await second.bridge.idle();
+  assert.equal(pressed(off), 0);
+});
+
+test("a voice message sent while the connection was down is found by the sweep and answered once", async () => {
+  const mate = firstMate();
+  const { bridge, slack, calls } = rig(mate.axi, {});
+  const event = voice("while you were away", { ts: slackTs(5) });
+  slack.history = [{ ...event, channel: undefined, channel_type: undefined, type: undefined }, { ...voice("someone else", { bot_id: "B2", user: "UOTHER", ts: slackTs(4) }) }];
+  bridge.state.heard = bridge.state.floor = slackTs(600);
+  await bridge.sweep();
+  await bridge.idle();
+  await bridge.sweep();
+  await bridge.idle();
+  assert.deepEqual(mate.said, [`${SHORT_PREFIX} while you were away`]);
+  assert.deepEqual(threaded(calls).map(([thread]) => thread), [event.ts]);
+});
+
+test("the bridge never posts a line that begins with the voice mark", async () => {
+  const mate = firstMate();
+  const { bridge, posts } = rig(mate.axi);
+  mate.cards.push({ id: "n1", kind: "note", title: "\u{1F399} do something", from: "your first mate" });
+  bridge.state.waiting = true;
+  await bridge.syncCards();
+  await next(bridge);
+  assert.ok(posts().length > 0);
+  assert.ok(posts().every((text) => !text.startsWith("\u{1F399}")));
+});
+
+test("a voice message stuck for minutes gets its alarm in its own thread, quoting its words and not the spoken prefix", async () => {
+  const mate = firstMate();
+  mate.unreachable = true;
+  const { bridge, calls } = rig(mate.axi);
+  const event = voice("what is waiting", { ts: slackTs(600) });
+  await bridge.handleEvent(event, "T1");
+  await bridge.retry();
+  await bridge.retry();
+  const alarms = threaded(calls).filter(([, text]) => /has not reached your first mate/.test(text));
+  assert.equal(alarms.length, 1);
+  assert.equal(alarms[0]?.[0], event.ts);
+  assert.match(alarms[0]?.[1] ?? "", /^Your message "what is waiting" has not reached/);
 });

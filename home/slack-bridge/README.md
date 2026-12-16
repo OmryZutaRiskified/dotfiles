@@ -49,6 +49,71 @@ connects out to Slack (Socket Mode), so it needs no open port.
   in (the display still sleeps and locks; a closed lid or battery power still
   sleeps). No password is needed either way.
 
+## Voice line (Siri)
+
+"Hey Siri, first mate" (also in CarPlay) runs a shortcut on your iPhone that posts
+your spoken words to your direct message with the bot's own key, behind the
+mark `🎙 `. The bridge treats such a message as your words, passes it to the
+first mate and posts the answer at once as a reply in that message's thread,
+as plain speakable text (no markdown, links, code, emoji or mentions). Nothing
+new listens on the Mac; it needs no new Slack permission.
+
+- **Only your own bot's root messages count**, in your direct message. A bot
+  message without the mark, from another bot, in another channel or inside a
+  thread is ignored, and the bridge strips a leading mark from its own posts.
+- **Short answers.** Voice words go to the first mate behind "(Spoken from the
+  car: answer in two or three plain sentences.)". An answer past about 1,200
+  characters is cut at a sentence, ends with "The rest is in Slack.", and
+  waits whole in the queue (reply `k`).
+- **`🎙 next`** reads the top waiting line into the thread (the whole line is
+  also posted in the direct message), with "Say one for ..., two for ...".
+  `🎙 bye` ends with no call to the first mate.
+- **Deciding by number.** After a decision was read out, a number or label
+  gets "Choose one, Approve and build, on <card>? Say yes." and nothing is
+  pressed. Only `🎙 yes` within 2 minutes presses it, once; anything else
+  cancels. A choice marked "confirm on your Mac" always stays on the Mac.
+- **Picks** in `config.json` (both default to true / short):
+  `"voice": { "short": true, "decide": true }`. With `"decide": false` a
+  number answers "Decide that one on a screen."
+- Log lines: `voice heard`, `voice answered after N s`, `voice served next in N ms`.
+
+### The shortcut "First mate" (build it once on the iPhone)
+
+The shortcut holds no key in this repo: the dotfiles are public. Build it in
+the Shortcuts app (about 5 minutes):
+
+1. New shortcut, named `First mate` (this is what Siri listens for).
+2. Add two **Text** actions: the bot token (`xoxb-...`, Slack app settings,
+   OAuth and Permissions) and your direct message's channel id (`D...`; on the
+   Mac: `python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/Library/Application Support/infinitary-slack-bridge/state.json')))['channel'])"`).
+   Name them `Key` and `Channel`, and fill them once. Add **Set variable**
+   `Done` to `no`.
+3. **Repeat 20 times**, then inside it:
+4. **Ask for Input** (Text), prompt `Go ahead` on the first round and `Anything else?` on later
+   ones (the repeat index); this makes Siri speak and listen.
+5. **Change case** of the input to lower case, **Replace text** `.` and `!` with nothing; **If** the
+   result is `bye` or `goodbye`: **Stop this shortcut**.
+6. **Get contents of URL** `https://slack.com/api/chat.postMessage`, method
+   POST, header `Authorization: Bearer <Key>`, form fields `channel` = `Channel`,
+   `text` = `🎙 ` followed by the input. **Get dictionary value** `ts` as `Thread`.
+7. **Speak text** `Asked`. **Set variable** `Done` to `no`.
+8. **Repeat 45 times** (every 2 seconds, up to 90 seconds): **If** `Done` is `no`, then
+   **Wait** 2 seconds; **Get contents of URL** `https://slack.com/api/conversations.replies`,
+   POST, same header, form fields `channel`, `ts` = `Thread`; **Get dictionary value**
+   `messages`; **Count** it; **If** the count is greater than 1: **Get item** at index 2,
+   **Get dictionary value** `text`, **Speak text** it, **Set variable** `Done` to `yes`.
+   Otherwise **Calculate** the repeat index modulo 7; **If** it is 0 (about every 15 seconds),
+   **Speak text** `Still working`. There is no "stop repeat" action: `Done` makes the
+   remaining rounds do nothing.
+9. After that repeat: **If** `Done` is `no`, **Speak text** `The answer will be in Slack`.
+10. Add to Siri: say "First mate". Try it once, parked.
+
+For `next` and a decision, just say them ("next", "one", "yes"): the shortcut
+posts them like any other words, and the bridge reads them as commands.
+No shortcut file is kept here: a hand-written one cannot be checked without
+an iPhone, and signing one (`shortcuts sign --mode anyone`) is left until it
+can be tried on a built shortcut. The key and channel fields would be blank.
+
 ## One-time setup
 
 1. In your Slack app: turn on Socket Mode and create an app-level token
@@ -65,7 +130,7 @@ connects out to Slack (Socket Mode), so it needs no open port.
 
 4. Write `~/Library/Application Support/infinitary-slack-bridge/config.json`
    with your workspace and member IDs (only this member's DMs are heard;
-   `"stayAwake": true` is optional, see above):
+   `"stayAwake": true` and the voice picks are optional, see above):
 
    ```json
    { "teamId": "T0123456", "memberId": "U0123456" }
@@ -96,4 +161,6 @@ for an answer): the `state.json` beside the config, mode 0600.
 
 - Slack and your workspace's owners keep what crosses it.
 - Anyone in your Slack account can instruct your first mate as you.
+- The phone shortcut holds the bot's key: whoever runs it on your unlocked phone
+  can instruct your first mate as you, and the key can also read the direct message.
 - Tests: `tests/slack-bridge.test.sh` (stand-ins for the command and Slack).
