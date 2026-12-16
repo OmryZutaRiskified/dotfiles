@@ -11,7 +11,9 @@
 // and what to reply. Anything else waits in a queue of messages already
 // rendered, and "next" posts the top one straight from memory, with no command
 // call and no first mate in between. And a word the first mate must answer gets
-// an instant "Sent": the answer joins the queue when it lands.
+// an instant "Sent": the answer joins the queue when it lands. Words spoken by
+// voice (the phone shortcut's marked messages) are the exception: no "Sent", and
+// the answer is posted at once in their thread, only a cut one queued whole.
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -708,9 +710,8 @@ export class Bridge {
       }
     }
     if (!job) {
-      // Words for the first mate. New words end the answer before them: still unread, it is stale.
+      // Unlike typed words, these keep a queued answer: the spoken one promised "The rest is in Slack".
       const prefix = this.o.voice?.short === false ? "" : `${SHORT_PREFIX} `;
-      state.outbox = state.outbox.filter((line) => line.kind !== "answer");
       state.inbox.push({ ts, text: `${prefix}${words}`, thread: ts, voice: true });
       state.waiting = true;
       this.save();
@@ -898,7 +899,8 @@ export class Bridge {
     this.save();
     const why = stuck.why ?? "the first mate has not taken it yet";
     this.o.log(`stalled: ${stuck.ts} has waited over ${STALL_MS / 60_000} minutes: ${why}`);
-    await this.send(`Your message "${stuck.text.slice(0, 60)}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`);
+    const asked = stuck.text.replace(`${SHORT_PREFIX} `, "").slice(0, 60);
+    await this.tellItem(stuck, `Your message "${asked}" has not reached your first mate for over ${STALL_MS / 60_000} minutes. Holding it: ${why}`);
   }
 
   /** Says a failure where its words came from: a voice message's thread (spoken), or the card's thread or the direct message. */

@@ -84,31 +84,35 @@ the Shortcuts app (about 5 minutes):
 
 1. New shortcut, named `First mate` (this is what Siri listens for).
 2. Add two **Text** actions: the bot token (`xoxb-...`, Slack app settings,
-   OAuth and Permissions) and your direct message's channel id (`D...`).
-   Name the variables `Key` and `Channel`. Fill them once.
+   OAuth and Permissions) and your direct message's channel id (`D...`; on the
+   Mac: `python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/Library/Application Support/infinitary-slack-bridge/state.json')))['channel'])"`).
+   Name them `Key` and `Channel`, and fill them once. Add **Set variable**
+   `Done` to `no`.
 3. **Repeat 20 times**, then inside it:
 4. **Ask for Input** (Text), prompt `Go ahead` on the first round and `Anything else?` on later
    ones (the repeat index); this makes Siri speak and listen.
-5. **If** the input (lower case) is `bye` or `goodbye`: **Stop this shortcut**.
+5. **Change case** of the input to lower case, **Replace text** `.` and `!` with nothing; **If** the
+   result is `bye` or `goodbye`: **Stop this shortcut**.
 6. **Get contents of URL** `https://slack.com/api/chat.postMessage`, method
    POST, header `Authorization: Bearer <Key>`, form fields `channel` = `Channel`,
-   `text` = `🎙 ` followed by the input. Keep its `ts` (Get dictionary value `ts`)
-   as `Thread`.
-7. **Speak text** `Asked`.
-8. **Repeat 45 times** (every 2 seconds, up to 90 seconds): **Wait** 2 seconds;
-   **Get contents of URL** `https://slack.com/api/conversations.replies`, POST,
-   same header, form fields `channel`, `ts` = `Thread`; **Get dictionary value**
-   `messages`; **Count** it; **If** the count is greater than 1: **Get item**
-   at index 2, **Get dictionary value** `text`, **Speak text** it, and
-   **Stop this repeat**. Every 15th round (**If** the repeat index is 7, 15, 22, ...)
-   **Speak text** `Still working`.
-9. If no reply came in 90 seconds: **Speak text** `The answer will be in Slack`.
+   `text` = `🎙 ` followed by the input. **Get dictionary value** `ts` as `Thread`.
+7. **Speak text** `Asked`. **Set variable** `Done` to `no`.
+8. **Repeat 45 times** (every 2 seconds, up to 90 seconds): **If** `Done` is `no`, then
+   **Wait** 2 seconds; **Get contents of URL** `https://slack.com/api/conversations.replies`,
+   POST, same header, form fields `channel`, `ts` = `Thread`; **Get dictionary value**
+   `messages`; **Count** it; **If** the count is greater than 1: **Get item** at index 2,
+   **Get dictionary value** `text`, **Speak text** it, **Set variable** `Done` to `yes`.
+   Otherwise **Calculate** the repeat index modulo 7; **If** it is 0 (about every 15 seconds),
+   **Speak text** `Still working`. There is no "stop repeat" action: `Done` makes the
+   remaining rounds do nothing.
+9. After that repeat: **If** `Done` is `no`, **Speak text** `The answer will be in Slack`.
 10. Add to Siri: say "First mate". Try it once, parked.
 
 For `next` and a decision, just say them ("next", "one", "yes"): the shortcut
 posts them like any other words, and the bridge reads them as commands.
-Signing and sharing a built shortcut is `shortcuts sign --mode anyone` on a Mac;
-the file is not kept here because it would carry your key.
+No shortcut file is kept here: a hand-written one cannot be checked without
+an iPhone, and signing one (`shortcuts sign --mode anyone`) is left until it
+can be tried on a built shortcut. The key and channel fields would be blank.
 
 ## One-time setup
 
@@ -157,4 +161,6 @@ for an answer): the `state.json` beside the config, mode 0600.
 
 - Slack and your workspace's owners keep what crosses it.
 - Anyone in your Slack account can instruct your first mate as you.
+- The phone shortcut holds the bot's key: whoever runs it on your unlocked phone
+  can instruct your first mate as you, and the key can also read the direct message.
 - Tests: `tests/slack-bridge.test.sh` (stand-ins for the command and Slack).

@@ -1194,7 +1194,7 @@ test("a voice message from the bot reaches the first mate as short-answer words,
   const event = voice("what is waiting");
   await bridge.handleEvent(event, "T1");
   await bridge.idle();
-  assert.deepEqual(mate.said, [`${SHORT_PREFIX} what is waiting`]);
+  assert.deepEqual(mate.said, ["(Spoken from the car: answer in two or three plain sentences.) what is waiting"]);
   assert.deepEqual(threaded(calls), [[event.ts, "Done. See the plan and run it. first. second."]]);
   assert.equal(calls.find((c) => c.method === "chat.postMessage")?.body.blocks, undefined);
   assert.deepEqual(posts(), ["Done. See the plan and run it. first. second."]);
@@ -1238,6 +1238,10 @@ test("an answer past 1,200 characters is cut at a sentence and ends with the res
   assert.equal(bridge.state.outbox.length, 1);
   assert.equal(bridge.state.outbox[0]?.kind, "answer");
   assert.ok(bridge.state.outbox[0]?.text.endsWith(long));
+  // The driver's next question must not delete the answer the spoken one promised.
+  await bridge.handleEvent(voice("and another thing"), "T1");
+  await bridge.idle();
+  assert.ok(bridge.state.outbox.some((line) => line.kind === "answer" && line.text.endsWith(long)));
 });
 
 test("spoken words carry no markdown, links, code, emoji or mentions", () => {
@@ -1348,6 +1352,14 @@ test("a card that changed or closed after the read-back is never pressed", async
   await bridge.syncCards();
   await bridge.handleEvent(voice("yes"), "T1");
   assert.match(threaded(calls).at(-1)?.[1] ?? "", /^That card changed/);
+  assert.equal(pressed(mate), 0);
+  mate.cards[0]!.title = "Build the voice line?";
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("1"), "T1");
+  mate.cards.length = 0;
+  await bridge.syncCards();
+  await bridge.handleEvent(voice("yes"), "T1");
+  assert.equal(threaded(calls).at(-1)?.[1], "That card is closed.");
   assert.equal(pressed(mate), 0);
 });
 
