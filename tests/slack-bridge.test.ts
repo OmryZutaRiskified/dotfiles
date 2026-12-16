@@ -1227,7 +1227,7 @@ test("bot messages that are not the captain's voice are ignored", async () => {
 
 test("an answer past 1,200 characters is cut at a sentence and ends with the rest in Slack, and waits whole for next", async () => {
   const long = Array.from({ length: 60 }, (_, i) => `Sentence number ${i + 1} is here.`).join(" ");
-  const mate = firstMate(() => long);
+  const mate = firstMate((words) => (words.includes("another thing") ? "Short." : long));
   const { bridge, calls } = rig(mate.axi);
   const event = voice("tell me everything");
   await bridge.handleEvent(event, "T1");
