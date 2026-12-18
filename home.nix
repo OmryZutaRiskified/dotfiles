@@ -76,27 +76,6 @@ in
     };
   };
 
-  # Searchable shell history (Ctrl-R). Local only: no cloud sync on a work Mac.
-  programs.atuin = {
-    enable = true;
-    package = inputs.nixpkgs-atuin.legacyPackages.${pkgs.stdenv.hostPlatform.system}.atuin;
-    enableZshIntegration = true;
-    flags = [ "--disable-up-arrow" ];  # keep Up for normal history + autosuggestions
-    settings = {
-      auto_sync = false;
-      update_check = false;
-      secrets_filter = true;
-      filter_mode_shell_up_key_binding = "directory";
-      # What `atuin setup --only --threads --daemon` writes; the config is a read-only Nix file.
-      search_mode = "daemon-fuzzy";
-      daemon = {
-        enabled = true;
-        autostart = true;
-      };
-      threads.enabled = true;
-    };
-  };
-
   programs.starship = {
     enable = true;
     settings = {
