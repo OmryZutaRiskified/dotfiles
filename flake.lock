@@ -125,22 +125,6 @@
         "type": "github"
       }
     },
-    "nixpkgs-atuin": {
-      "locked": {
-        "lastModified": 1797425510,
-        "narHash": "sha256-9z8WODBhv+2U4c1m9WsU0oUydE9/Wsv42wnB2hRSfjM=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "c25e7452276f8751982e49775b68160ca12d2f7e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "master",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
     "nixpkgs_2": {
       "locked": {
         "lastModified": 1791011291,
@@ -198,7 +182,6 @@
         "nix-darwin": "nix-darwin",
         "nix-homebrew": "nix-homebrew",
         "nixpkgs": "nixpkgs",
-        "nixpkgs-atuin": "nixpkgs-atuin",
         "no-mistakes": "no-mistakes",
         "treehouse": "treehouse"
       }
