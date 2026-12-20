@@ -29,6 +29,7 @@ Running the switch builds:
 - Shell (zsh, aliases, starship prompt)
 - Editor (Neovim config with the rose-pine moon theme)
 - Terminal (WezTerm config with the rose-pine moon theme and dimmed unfocused windows)
+- Typo-fix keys in any app through Hammerspoon and the offline Harper checker: Ctrl+F fixes the word at the cursor, Ctrl+Shift+F the whole line (terminals keep their own Ctrl+F); see "Typo-fix keys" below
 - Agent configs (Claude, Codex, opencode all share one AGENTS.md)
 - Optional Pi theme and local extensions, generic UI settings and model overrides, plus two deliberately pinned third-party Pi packages
 
@@ -145,6 +146,19 @@ If you don't use it, just remove it from `brews` in your copy.
 The files under `home/` are the real files - editing them here is editing your live config, no rebuild needed to see the change in your editor.
 `home.nix` uses `mkOutOfStoreSymlink` to point paths like `~/.config/nvim` straight at `home/.config/nvim` in this repo, so the two never drift out of sync.
 You only run `./rebuild.sh` when you change something that isn't just a symlinked file, like a package list or a system default.
+
+## Typo-fix keys
+
+`home/.hammerspoon/typo_fix.lua` binds two keys in every app except terminals:
+
+- Ctrl+F fixes the word at or just before the cursor.
+- Ctrl+Shift+F fixes every typo and grammar slip on the current line.
+
+It selects the text, checks it offline with `harper-cli`, pastes the fix in place (Cmd+Z undoes it) and puts your clipboard back.
+Words Harper should leave alone, such as tool names, go one per line in `home/.config/harper/dictionary.txt`.
+After the first switch, allow Hammerspoon once in System Settings > Privacy & Security > Accessibility.
+Ctrl+F replaces the macOS "forward one character" key in text fields; terminals such as WezTerm are left out so the shell, Neovim and WezTerm's Ctrl+Shift+F search keep working.
+`tests/typo-fix.test.sh` checks the text logic against real Harper output.
 
 ## Optional Pi configuration
 

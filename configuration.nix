@@ -62,7 +62,7 @@
       RunAtLoad = true;
       AbandonProcessGroup = true;
     };
-  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" "macshot" "Rectangle" "Maccy" ]);
+  }) [ "Twingate" "Border0" "Stats" "Thaw" "MeetingBar" "macshot" "Rectangle" "Maccy" "Hammerspoon" ]);
   homebrew = {
     enable = true;
     onActivation.cleanup = "none";  # work Mac: never remove packages that aren't listed here (see VISION.md)
@@ -87,6 +87,7 @@
       "whatsapp"  # official native client (self-updates)
       "cursor-cli"  # Cursor agent CLI (`cursor-agent`)
       "google-drive"  # Drive for desktop: the daily mac-backup zip lands in My Drive/Mac backup
+      "hammerspoon"  # global keys from home/.hammerspoon (Ctrl+F typo fix); not in nixpkgs. Needs Accessibility once.
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
   };
