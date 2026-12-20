@@ -24,6 +24,7 @@ local DICTIONARY = HOME .. "/.config/harper/dictionary.txt"
 
 -- Hammerspoon starts with launchd's PATH, which has no Nix profile in it.
 local function harperPath()
+  if M.harper then return M.harper end
   local candidates = {
     "/etc/profiles/per-user/" .. (os.getenv("USER") or "") .. "/bin/harper-cli",
     HOME .. "/.nix-profile/bin/harper-cli",
@@ -95,13 +96,13 @@ local function finish(saved, message)
   -- Put the earlier clipboard back, marked restored so clipboard managers
   -- such as Maccy do not add it to their history a second time.
   hs.timer.doAfter(0.3, function()
+    busy = false
     if next(saved) then
       saved["org.nspasteboard.RestoredType"] = ""
       hs.pasteboard.writeAllData(saved)
     else
       hs.pasteboard.clearContents()
     end
-    busy = false
   end)
   hs.alert.show(message, 1.2)
 end
@@ -127,15 +128,36 @@ local function fix(mode)
   end
   hs.eventtap.keyStroke({ "cmd", "shift" }, "left", 0)
 
-  local function withText(text)
+  local function failed(why)
+    hs.eventtap.keyStroke({}, "right", 0)
+    finish(saved, "Typo fix failed: " .. why)
+  end
+
+  -- Every step after this runs in a timer or task callback. Any error there
+  -- must still reach finish, which clears busy; otherwise both keys stay dead
+  -- until Hammerspoon reloads.
+  local function guarded(step)
+    return function(...)
+      local ok, err = pcall(step, ...)
+      if not ok then failed(tostring(err)) end
+    end
+  end
+
+  local withText = guarded(function(text)
     if not text or text == "" then
       hs.eventtap.keyStroke({}, "right", 0)
       finish(saved, "No text to check")
       return
     end
-    local task = hs.task.new(harper, function(_, stdout)
-      local ok, output = pcall(hs.json.decode, stdout)
-      local fixed, changes = core.fix(text, ok and output or {}, mode)
+    local function onDone(_, stdout)
+      -- harper-cli exits 1 both when it finds lints and when it fails, so a
+      -- run counts as good only when it printed its JSON array.
+      local ok, output = pcall(hs.json.decode, stdout or "")
+      if not ok or type(output) ~= "table" then
+        failed("harper-cli gave no result")
+        return
+      end
+      local fixed, changes = core.fix(text, output, mode)
       if #changes == 0 then
         hs.eventtap.keyStroke({}, "right", 0)
         finish(saved, "No typo")
@@ -150,17 +172,31 @@ local function fix(mode)
       local lines = {}
       for _, c in ipairs(changes) do lines[#lines + 1] = c.from .. " → " .. c.to end
       finish(saved, table.concat(lines, "\n"))
-    end, { "lint", "--format", "json", "--quiet", "-u", DICTIONARY })
-    task:start()
+    end
+    local task = hs.task.new(harper, guarded(onDone),
+      { "lint", "--format", "json", "--quiet", "-u", M.dictionary or DICTIONARY })
+    if not (task and task:start()) then
+      failed("could not start harper-cli")
+      return
+    end
     task:setInput(text)
     task:closeInput()
-  end
+  end)
 
   -- Let the app apply the selection keystrokes before reading it.
-  hs.timer.doAfter(0.08, function()
+  hs.timer.doAfter(0.08, guarded(function()
     local text = selectedTextViaAX(focusedElement())
     if text then withText(text) else selectedTextViaCopy(withText) end
-  end)
+  end))
+end
+
+-- An error before fix hands off to its timer would otherwise leave busy set.
+function M.press(mode)
+  local ok, err = pcall(fix, mode)
+  if not ok then
+    busy = false
+    hs.alert.show("Typo fix failed: " .. tostring(err))
+  end
 end
 
 local hotkeys = {}
@@ -171,10 +207,14 @@ local function updateForApp(bundleID)
   end
 end
 
-function M.start()
+-- opts.harper and opts.dictionary: paths to use instead of the Nix profile's
+-- harper-cli and the linked word list.
+function M.start(opts)
+  M.harper = opts and opts.harper
+  M.dictionary = opts and opts.dictionary
   hotkeys = {
-    hs.hotkey.new({ "ctrl" }, "f", function() fix("word") end),
-    hs.hotkey.new({ "ctrl", "shift" }, "f", function() fix("line") end),
+    hs.hotkey.new({ "ctrl" }, "f", function() M.press("word") end),
+    hs.hotkey.new({ "ctrl", "shift" }, "f", function() M.press("line") end),
   }
   M.watcher = hs.application.watcher.new(function(_, event, app)
     if event == hs.application.watcher.activated and app then
