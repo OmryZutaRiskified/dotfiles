@@ -114,7 +114,7 @@ end
 local function runHarper(text, mode, done, taught)
   local harper = harperPath()
   if not harper then
-    done("harper-cli not found; the dotfiles rebuild installs it (README, Typo-fix keys)")
+    done("harper-cli not found; see README, Typo-fix keys")
     return
   end
   -- The word list is optional (README, teammate install). Without it
@@ -217,7 +217,7 @@ local function fix(mode)
     return
   end
   if not harperPath() then
-    notifyError("harper-cli not found; the dotfiles rebuild installs it (README, Typo-fix keys)")
+    notifyError("harper-cli not found; see README, Typo-fix keys")
     return
   end
   busy = true
