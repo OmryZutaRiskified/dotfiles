@@ -114,7 +114,7 @@ end
 local function runHarper(text, mode, done, taught)
   local harper = harperPath()
   if not harper then
-    done("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
+    done("harper-cli not found; the dotfiles rebuild installs it (README, Typo-fix keys)")
     return
   end
   -- The word list is optional (README, teammate install). Without it
@@ -154,7 +154,8 @@ local SELF_CHECK_FIXED = "segment for test merchant?"
 
 -- Runs on load: a known typo through the keys' own harper check, without
 -- taught pairs (one could rewrite "emrchant"), so a missing or broken
--- harper-cli shows an alert at login rather than failing on the first press.
+-- harper-cli is reported at login rather than on the first press. It is a
+-- notification, not an on-screen alert, since the person may be mid-work.
 -- The result stays in M.selfCheckResult: "ok" or the problem.
 function M.selfCheck()
   M.selfCheckResult = nil
@@ -166,7 +167,7 @@ function M.selfCheck()
     M.selfCheckResult = problem or "ok"
     if problem then
       log.e("self-check: " .. problem)
-      hs.alert.show("Typo fix is not working: " .. problem, 10)
+      hs.notify.new({ title = "Typo fix is not working", informativeText = problem }):send()
     end
   end, {})
 end
@@ -216,7 +217,7 @@ local function fix(mode)
     return
   end
   if not harperPath() then
-    notifyError("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
+    notifyError("harper-cli not found; the dotfiles rebuild installs it (README, Typo-fix keys)")
     return
   end
   busy = true

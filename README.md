@@ -182,7 +182,7 @@ Harper is found in the Nix profile or in Homebrew, so nothing in the files names
 ### Checks
 
 - `tests/typo-fix.test.sh` checks the text logic against real Harper output.
-- Each time Hammerspoon loads the config, it runs a known typo through the keys' own Harper check. If the module fails to load, `harper-cli` is missing or the fix comes out wrong, an alert says what is wrong. When the keys work, nothing shows.
+- Each time Hammerspoon loads the config, it runs a known typo through the keys' own Harper check. If the module fails to load, `harper-cli` is missing or the fix comes out wrong, a macOS notification says what is wrong. When the keys work, nothing shows.
 
 ## Optional Pi configuration
 
