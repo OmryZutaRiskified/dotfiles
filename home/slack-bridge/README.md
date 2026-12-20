@@ -77,42 +77,55 @@ new listens on the Mac; it needs no new Slack permission.
   number answers "Decide that one on a screen."
 - Log lines: `voice heard`, `voice answered after N s`, `voice served next in N ms`.
 
-### The shortcut "First mate" (build it once on the iPhone)
+### The shortcut "First Mate" (build it once in the Shortcuts app)
 
 The shortcut holds no key in this repo: the dotfiles are public. Build it in
-the Shortcuts app (about 5 minutes):
+the Shortcuts app on the Mac (it syncs to the iPhone through iCloud). Every
+action from step 3 on sits inside the outer **Repeat**.
 
-1. New shortcut, named `First mate` (this is what Siri listens for).
-2. Add two **Text** actions: the bot token (`xoxb-...`, Slack app settings,
-   OAuth and Permissions) and your direct message's channel id (`D...`; on the
-   Mac: `python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/Library/Application Support/infinitary-slack-bridge/state.json')))['channel'])"`).
-   Name them `Key` and `Channel`, and fill them once. Add **Set variable**
-   `Done` to `no`.
-3. **Repeat 20 times**, then inside it:
-4. **Ask for Input** (Text), prompt `Go ahead` on the first round and `Anything else?` on later
-   ones (the repeat index); this makes Siri speak and listen.
-5. **Change case** of the input to lower case, **Replace text** `.` and `!` with nothing; **If** the
-   result is `bye` or `goodbye`: **Stop this shortcut**.
-6. **Get contents of URL** `https://slack.com/api/chat.postMessage`, method
-   POST, header `Authorization: Bearer <Key>`, form fields `channel` = `Channel`,
-   `text` = `🎙 ` followed by the input. **Get dictionary value** `ts` as `Thread`.
-7. **Speak text** `Asked`. **Set variable** `Done` to `no`.
-8. **Repeat 45 times** (every 2 seconds, up to 90 seconds): **If** `Done` is `no`, then
-   **Wait** 2 seconds; **Get contents of URL** `https://slack.com/api/conversations.replies`,
-   POST, same header, form fields `channel`, `ts` = `Thread`; **Get dictionary value**
-   `messages`; **Count** it; **If** the count is greater than 1: **Get item** at index 2,
-   **Get dictionary value** `text`, **Speak text** it, **Set variable** `Done` to `yes`.
-   Otherwise **Calculate** the repeat index modulo 7; **If** it is 0 (about every 15 seconds),
-   **Speak text** `Still working`. There is no "stop repeat" action: `Done` makes the
-   remaining rounds do nothing.
-9. After that repeat: **If** `Done` is `no`, **Speak text** `The answer will be in Slack`.
-10. Add to Siri: say "First mate". Try it once, parked.
+1. New shortcut, named `First Mate` (this is what Siri listens for).
+2. A **Text** with the bot token (`xoxb-...`, Slack app settings, OAuth and
+   Permissions), then **Set variable** `Key`. A **Text** with your direct
+   message's channel id (`D...`; on the Mac:
+   `python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/Library/Application Support/infinitary-slack-bridge/state.json')))['channel'])"`),
+   then **Set variable** `Channel`.
+3. **Repeat 20 times**. **Ask for Input** (Text), prompt `Go ahead`; this makes
+   Siri speak and listen.
+4. **Get contents of URL** `https://slack.com/api/chat.postMessage`, method
+   POST, header `Authorization` = `Bearer ` + `Key`, form fields `channel` =
+   `Channel`, `text` = `🎙 ` followed by the input. **Get dictionary value**
+   `ts`, **Set variable** `Thread`.
+5. **If** `Thread` does not have any value: **Speak** `Slack did not take that`,
+   **Stop this shortcut**. Otherwise: **Speak** `Asked`.
+6. **Nothing**, **Set variable** `Answer` to it, so each round starts empty.
+7. **Repeat 40 times** (every 2 seconds, up to 80 seconds), and inside it
+   **If** `Answer` does not have any value:
+   - **If** any of: Repeat Index (the inner one, shown as Repeat Index 2) is
+     15, is 30: **Speak** `Still working`.
+   - **Wait** 2 seconds.
+   - **Get contents of URL** `https://slack.com/api/conversations.replies`,
+     POST, same header, form fields `channel` = `Channel`, `ts` = `Thread`.
+     **Get dictionary value** `messages`, **Set variable** `Messages`,
+     **Count** it.
+   - **If** the count is greater than 1: **Get item** at index 2 of
+     `Messages`, **Get dictionary value** `text`, **Set variable** `Answer`.
 
-For `next` and a decision, just say them ("next", "one", "yes"): the shortcut
-posts them like any other words, and the bridge reads them as commands.
-No shortcut file is kept here: a hand-written one cannot be checked without
-an iPhone, and signing one (`shortcuts sign --mode anyone`) is left until it
-can be tried on a built shortcut. The key and channel fields would be blank.
+   There is no "stop repeat" action: once `Answer` is set, the remaining
+   rounds do nothing.
+8. After that repeat: **If** `Answer` has any value: **Speak** `Answer`; a
+   **Text** holding `Answer`; **If** that Text is `Goodbye.`: **Stop this
+   shortcut**. Otherwise: **Speak** `The answer will be in Slack`, **Stop this
+   shortcut**. (`Answer` alone offers only "has any value"; the Text gives
+   the If a text to compare.)
+9. Run it once by tapping and choose Always Allow for slack.com. Then try
+   "Hey Siri, First Mate", parked.
+
+To end, say "bye": the bridge answers "Goodbye." to bye or goodbye in any case
+or punctuation, and the shortcut stops on that answer. For `next` and a
+decision, just say them ("next", "one", "yes"): the shortcut posts them like
+any other words, and the bridge reads them as commands. No shortcut file is
+kept here: `shortcuts sign` refused hand-written files, and the key and
+channel would have to be filled in anyway.
 
 ## One-time setup
 
