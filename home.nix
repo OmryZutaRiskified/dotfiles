@@ -17,6 +17,9 @@ in
     lazygit
     neovim
     ffmpeg    # video encoding for the story-video skill
+    # offline spell and grammar checker (harper-cli) behind the Hammerspoon typo-fix keys;
+    # from unstable, since 2.3.0 in the stable release splits "adress" into "a dress"
+    inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.harper
     (callPackage ./packages/groundcover.nix { })  # groundcover CLI (not in nixpkgs or Homebrew)
     # cloud / infra
     gh
@@ -96,6 +99,11 @@ in
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/nvim";
   home.file.".config/herdr".source =
     config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/herdr";
+  # Hammerspoon keys and the typo-fix word list (harper-cli -u); add a word on its own line.
+  home.file.".hammerspoon".source =
+    config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.hammerspoon";
+  home.file.".config/harper".source =
+    config.lib.file.mkOutOfStoreSymlink "${dotfiles}/home/.config/harper";
   # ~/.claude/settings.json is NOT symlinked: on a work Mac IT writes telemetry
   # env vars (with a token) and security hooks into it. Instead, deep-merge the
   # repo's settings on top of whatever is there, so IT keys survive and no

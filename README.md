@@ -29,6 +29,7 @@ Running the switch builds:
 - Shell (zsh, aliases, starship prompt)
 - Editor (Neovim config with the rose-pine moon theme)
 - Terminal (WezTerm config with the rose-pine moon theme and dimmed unfocused windows)
+- Typo-fix keys in any app through Hammerspoon and the offline Harper checker: Ctrl+F fixes the word at the cursor, Ctrl+Shift+F the whole line, Ctrl+Option+F teaches a fix (terminals keep their own Ctrl+F); see "Typo-fix keys" below
 - Agent configs (Claude, Codex, opencode all share one AGENTS.md)
 - Optional Pi theme and local extensions, generic UI settings and model overrides, plus two deliberately pinned third-party Pi packages
 
@@ -145,6 +146,43 @@ If you don't use it, just remove it from `brews` in your copy.
 The files under `home/` are the real files - editing them here is editing your live config, no rebuild needed to see the change in your editor.
 `home.nix` uses `mkOutOfStoreSymlink` to point paths like `~/.config/nvim` straight at `home/.config/nvim` in this repo, so the two never drift out of sync.
 You only run `./rebuild.sh` when you change something that isn't just a symlinked file, like a package list or a system default.
+
+## Typo-fix keys
+
+`home/.hammerspoon/typo_fix.lua` binds three keys in every app except terminals:
+
+- Ctrl+F fixes the word at or just before the cursor.
+- Ctrl+Shift+F fixes every typo and grammar slip on the current line.
+- Ctrl+Option+F teaches a fix: put the cursor right after the right word and press it. A prompt asks which typo it fixes; if Ctrl+F replaced a typo in the last two minutes, that typo is filled in and Enter saves the pair.
+
+The fix keys select the text, check it offline with `harper-cli`, paste the fix in place (Cmd+Z undoes it) and put your clipboard back.
+Taught pairs live in `home/.config/harper/replacements.txt`, one `typo -> word` per line, and win over Harper's own suggestions.
+Words Harper should leave alone, such as tool names, go one per line in `home/.config/harper/dictionary.txt`.
+After the first switch, allow Hammerspoon once in System Settings > Privacy & Security > Accessibility; the first key press asks for it.
+Ctrl+F replaces the macOS "forward one character" key in text fields; terminals such as WezTerm are left out so the shell, Neovim and WezTerm's Ctrl+Shift+F search keep working.
+
+### On a Mac without these dotfiles
+
+The keys need only Hammerspoon, Harper and three files from this repo:
+
+```sh
+brew install --cask hammerspoon
+brew install harper
+git clone https://github.com/OmryZutaRiskified/dotfiles.git
+mkdir -p ~/.hammerspoon ~/.config/harper
+cp dotfiles/home/.hammerspoon/typo_fix.lua dotfiles/home/.hammerspoon/typo_fix_core.lua ~/.hammerspoon/
+cp dotfiles/home/.config/harper/dictionary.txt ~/.config/harper/  # optional word list
+touch ~/.config/harper/replacements.txt                          # your taught pairs
+```
+
+If you have no `~/.hammerspoon/init.lua` yet, copy `dotfiles/home/.hammerspoon/init.lua` there too; otherwise add `require("typo_fix").start()` to yours.
+Open Hammerspoon, allow it in Accessibility when the first key press asks, and choose Reload Config from its menu bar icon.
+Harper is found in the Nix profile or in Homebrew, so nothing in the files names a user or a folder.
+
+### Checks
+
+- `tests/typo-fix.test.sh` checks the text logic against real Harper output.
+- Each time Hammerspoon loads the config, it runs a known typo through the keys' own Harper check. If the module fails to load, `harper-cli` is missing or the fix comes out wrong, a macOS notification says what is wrong. When the keys work, nothing shows.
 
 ## Optional Pi configuration
 
