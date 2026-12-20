@@ -1,0 +1,2 @@
+# Taught typo fixes, one "typo -> word" per line. The typo-fix keys apply
+# these before Harper's suggestions. Ctrl+Option+F adds a line; edit freely.

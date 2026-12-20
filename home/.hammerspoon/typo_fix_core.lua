@@ -23,33 +23,81 @@ local function byteRange(text, charStart, charEnd)
   return first, after - 1
 end
 
--- The character span of the last word in text: the word the cursor sits on or
--- just after, skipping trailing spaces and punctuation such as "emrchant?".
-function M.lastWordSpan(text)
-  local chars = {}
-  for _, cp in utf8.codes(text) do chars[#chars + 1] = cp end
-  local function isWord(cp)
-    return cp >= 128 or (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90)
-      or (cp >= 97 and cp <= 122) or cp == 39
-  end
-  local e = #chars
-  while e > 0 and not isWord(chars[e]) do e = e - 1 end
-  if e == 0 then return nil end
-  local s = e
-  while s > 1 and isWord(chars[s - 1]) do s = s - 1 end
-  return s - 1, e -- 0-based start, exclusive end, as Harper counts
+local function isWord(cp)
+  return cp >= 128 or (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90)
+    or (cp >= 97 and cp <= 122) or cp == 39
 end
 
--- harperOutput is harper-cli's decoded `lint --format json` array.
--- mode "word" fixes only the lint touching the last word of text;
--- mode "line" fixes every lint in text.
+-- Every word in text as { s, e }: 0-based start and exclusive end in
+-- characters, as Harper counts.
+function M.wordSpans(text)
+  local spans, i, start = {}, 0, nil
+  for _, cp in utf8.codes(text) do
+    if isWord(cp) then
+      start = start or i
+    elseif start then
+      spans[#spans + 1] = { s = start, e = i }
+      start = nil
+    end
+    i = i + 1
+  end
+  if start then spans[#spans + 1] = { s = start, e = i } end
+  return spans
+end
+
+-- The word the cursor sits on or just after, skipping trailing spaces and
+-- punctuation such as "emrchant?".
+function M.lastWordSpan(text)
+  local spans = M.wordSpans(text)
+  local last = spans[#spans]
+  if last then return last.s, last.e end
+end
+
+-- Taught pairs, one "typo -> word" per line; # starts a comment.
+-- Returns a table keyed by the lowercased typo.
+function M.parseReplacements(content)
+  local map = {}
+  for line in (content or ""):gmatch("[^\n]+") do
+    local typo, word = line:match("^%s*([^#]-)%s*%->%s*(.-)%s*$")
+    if typo and typo ~= "" and word ~= "" then map[typo:lower()] = word end
+  end
+  return map
+end
+
+-- A taught word keeps a capital first letter typed on the typo ("Teh" -> "The").
+local function matchCase(typo, word)
+  if typo:match("^%u") then return word:sub(1, 1):upper() .. word:sub(2) end
+  return word
+end
+
+-- harperOutput is harper-cli's decoded `lint --format json` array, and
+-- replacements the taught pairs from M.parseReplacements, which win over Harper.
+-- mode "word" fixes only the word at the end of text;
+-- mode "line" fixes every typo in text.
 -- Returns the corrected text and a list of { from = , to = } changes.
-function M.fix(text, harperOutput, mode)
+function M.fix(text, harperOutput, mode, replacements)
+  local taught = {}
+  for _, w in ipairs(M.wordSpans(text)) do
+    local first, last = byteRange(text, w.s, w.e)
+    local typo = text:sub(first, last)
+    local word = replacements and replacements[typo:lower()]
+    if word then
+      taught[#taught + 1] = { s = w.s, e = w.e, to = matchCase(typo, word), taught = true }
+    end
+  end
+  local function overlapsTaught(s, e)
+    for _, t in ipairs(taught) do
+      if s < t.e and e > t.s then return true end
+    end
+  end
+
   local lints = {}
+  for _, t in ipairs(taught) do lints[#lints + 1] = t end
   for _, file in ipairs(harperOutput or {}) do
     for _, lint in ipairs(file.lints or {}) do
       local to = replacement(lint)
-      if to and not SKIPPED_RULES[lint.rule] and lint.span then
+      if to and not SKIPPED_RULES[lint.rule] and lint.span
+        and not overlapsTaught(lint.span.char_start, lint.span.char_end) then
         lints[#lints + 1] = {
           s = lint.span.char_start, e = lint.span.char_end,
           to = to, spelling = lint.kind == "Spelling",
@@ -63,7 +111,8 @@ function M.fix(text, harperOutput, mode)
     local pick
     if ws then
       for _, l in ipairs(lints) do
-        if l.s < we and l.e > ws and (not pick or (l.spelling and not pick.spelling)) then
+        if l.s < we and l.e > ws and (not pick or l.taught
+          or (l.spelling and not pick.spelling and not pick.taught)) then
           pick = l
         end
       end

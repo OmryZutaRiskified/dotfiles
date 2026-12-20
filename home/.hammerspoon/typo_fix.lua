@@ -1,12 +1,16 @@
 -- Typo-fix keys, in any app:
 --   Ctrl+F        fixes the word at or just before the cursor
 --   Ctrl+Shift+F  fixes every typo on the current line
--- Text is checked offline by harper-cli (home.nix) with the word list in
--- ~/.config/harper/dictionary.txt. The fix is pasted in place, so Cmd+Z undoes it.
+--   Ctrl+Option+F teaches the word at the cursor as the fix for a typo
+-- Text is checked offline by harper-cli (Nix or Homebrew) with the optional
+-- word list in ~/.config/harper/dictionary.txt; taught pairs in
+-- ~/.config/harper/replacements.txt win over Harper. The fix is pasted in
+-- place, so Cmd+Z undoes it.
 
 local core = require("typo_fix_core")
 
 local M = {}
+local log = hs.logger.new("typo_fix", "info")
 
 -- Terminals use Ctrl+F themselves (shell forward-char, Neovim page down, less)
 -- and WezTerm opens its search on Ctrl+Shift+F, so both keys pass through there.
@@ -21,14 +25,27 @@ local PASS_THROUGH = {
 
 local HOME = os.getenv("HOME")
 local DICTIONARY = HOME .. "/.config/harper/dictionary.txt"
+local REPLACEMENTS = HOME .. "/.config/harper/replacements.txt"
 
--- Hammerspoon starts with launchd's PATH, which has no Nix profile in it.
+-- Read on every press, so a pair taught or edited by hand counts at once.
+local function replacements()
+  local f = io.open(M.replacementsPath or REPLACEMENTS, "r")
+  if not f then return {} end
+  local content = f:read("a")
+  f:close()
+  return core.parseReplacements(content)
+end
+
+-- Hammerspoon starts with launchd's PATH, which has neither the Nix profile
+-- nor Homebrew in it.
 local function harperPath()
   if M.harper then return M.harper end
   local candidates = {
     "/etc/profiles/per-user/" .. (os.getenv("USER") or "") .. "/bin/harper-cli",
     HOME .. "/.nix-profile/bin/harper-cli",
     "/run/current-system/sw/bin/harper-cli",
+    "/opt/homebrew/bin/harper-cli",
+    "/usr/local/bin/harper-cli",
   }
   for _, p in ipairs(candidates) do
     if hs.fs.attributes(p) then return p end
@@ -90,6 +107,64 @@ local function selectedTextViaCopy(callback)
   end)
 end
 
+-- Checks text with harper-cli and calls done(err, fixed, changes) once.
+-- harper-cli exits 1 both when it finds lints and when it fails, so a run
+-- counts as good only when it printed its JSON array.
+local function runHarper(text, mode, done)
+  local harper = harperPath()
+  if not harper then
+    done("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
+    return
+  end
+  local task = hs.task.new(harper, function(_, stdout)
+    local ok, output = pcall(hs.json.decode, stdout or "")
+    if not ok or type(output) ~= "table" then
+      done("harper-cli gave no result")
+      return
+    end
+    local okFix, fixed, changes = pcall(core.fix, text, output, mode, replacements())
+    if not okFix then done(tostring(fixed)) return end
+    done(nil, fixed, changes)
+  end, { "lint", "--format", "json", "--quiet", "-u", M.dictionary or DICTIONARY })
+  if not task then
+    done("could not start harper-cli")
+    return
+  end
+  -- Input written after start() can arrive after harper-cli has already read
+  -- an empty stdin and found nothing, so it is primed before the start.
+  task:setInput(text)
+  if not task:start() then
+    done("could not start harper-cli")
+    return
+  end
+  task:closeInput()
+end
+
+-- Runs the same check as the keys on text, with no keystrokes or clipboard,
+-- and keeps the result in M.lastCheck for tests/typo-fix-hammerspoon.test.sh.
+function M.check(text, mode)
+  M.lastCheck = { done = false }
+  runHarper(text, mode, function(err, fixed, changes)
+    if err then log.e(err) end
+    M.lastCheck = { done = true, err = err, fixed = fixed, changes = changes and #changes }
+  end)
+end
+
+-- Saves "typo -> word" so the next press fixes typo as word. Returns an error
+-- message, or nil once saved.
+function M.teach(typo, word)
+  typo = (typo or ""):match("^%s*(.-)%s*$")
+  word = (word or ""):match("^%s*(.-)%s*$")
+  if typo == "" or word == "" or typo:find("->", 1, true) or typo:find("#", 1, true) then
+    return "a taught pair needs a typo and a word"
+  end
+  local path = M.replacementsPath or REPLACEMENTS
+  local f, err = io.open(path, "a")
+  if not f then return "cannot save to " .. path .. ": " .. tostring(err) end
+  f:write(typo, " -> ", word, "\n")
+  f:close()
+end
+
 local busy = false
 
 local function finish(saved, message)
@@ -107,11 +182,20 @@ local function finish(saved, message)
   hs.alert.show(message, 1.2)
 end
 
+local function notifyError(message)
+  log.e(message)
+  hs.alert.show("Typo fix failed: " .. message, 3)
+end
+
 local function fix(mode)
   if busy then return end
-  local harper = harperPath()
-  if not harper then
-    hs.alert.show("Typo fix: harper-cli not found, run the dotfiles rebuild")
+  -- Without Accessibility the keystrokes below go nowhere; ask once instead.
+  if not hs.accessibilityState(true) then
+    hs.alert.show("Typo fix: allow Hammerspoon in System Settings > Privacy & Security > Accessibility", 4)
+    return
+  end
+  if not harperPath() then
+    notifyError("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
     return
   end
   busy = true
@@ -129,6 +213,7 @@ local function fix(mode)
   hs.eventtap.keyStroke({ "cmd", "shift" }, "left", 0)
 
   local function failed(why)
+    log.e(why)
     hs.eventtap.keyStroke({}, "right", 0)
     finish(saved, "Typo fix failed: " .. why)
   end
@@ -149,15 +234,11 @@ local function fix(mode)
       finish(saved, "No text to check")
       return
     end
-    local function onDone(_, stdout)
-      -- harper-cli exits 1 both when it finds lints and when it fails, so a
-      -- run counts as good only when it printed its JSON array.
-      local ok, output = pcall(hs.json.decode, stdout or "")
-      if not ok or type(output) ~= "table" then
-        failed("harper-cli gave no result")
+    runHarper(text, mode, guarded(function(err, fixed, changes)
+      if err then
+        failed(err)
         return
       end
-      local fixed, changes = core.fix(text, output, mode)
       if #changes == 0 then
         hs.eventtap.keyStroke({}, "right", 0)
         finish(saved, "No typo")
@@ -169,18 +250,13 @@ local function fix(mode)
         ["org.nspasteboard.TransientType"] = "",
       })
       hs.eventtap.keyStroke({ "cmd" }, "v", 0)
+      if mode == "word" then
+        M.lastFix = { from = changes[1].from, to = changes[1].to, at = hs.timer.secondsSinceEpoch() }
+      end
       local lines = {}
       for _, c in ipairs(changes) do lines[#lines + 1] = c.from .. " → " .. c.to end
       finish(saved, table.concat(lines, "\n"))
-    end
-    local task = hs.task.new(harper, guarded(onDone),
-      { "lint", "--format", "json", "--quiet", "-u", M.dictionary or DICTIONARY })
-    if not (task and task:start()) then
-      failed("could not start harper-cli")
-      return
-    end
-    task:setInput(text)
-    task:closeInput()
+    end))
   end)
 
   -- Let the app apply the selection keystrokes before reading it.
@@ -190,12 +266,60 @@ local function fix(mode)
   end))
 end
 
+-- Ctrl+Option+F: the word just before the cursor is the right word. Its typo
+-- is the one the last Ctrl+F replaced, if that was in the last two minutes
+-- (the person undid or retyped that fix); otherwise a prompt asks for it.
+local function teachAtCursor()
+  if busy then return end
+  if not hs.accessibilityState(true) then
+    hs.alert.show("Typo fix: allow Hammerspoon in System Settings > Privacy & Security > Accessibility", 4)
+    return
+  end
+  busy = true
+  local saved = hs.pasteboard.readAllData() or {}
+  hs.eventtap.keyStroke({ "alt", "shift" }, "left", 0)
+  hs.timer.doAfter(0.08, function()
+    local function withWord(text)
+      local ok, err = pcall(function()
+        hs.eventtap.keyStroke({}, "right", 0)
+        local word = text and text:match("([%w'\128-\255]+)%W*$")
+        if not word then
+          finish(saved, "Teach: put the cursor right after the right word")
+          return
+        end
+        local last = M.lastFix
+        local typo
+        if last and hs.timer.secondsSinceEpoch() - last.at < 120 and last.to ~= word then
+          typo = last.from
+        else
+          local button, answer = hs.dialog.textPrompt("Teach a typo",
+            "Which typo should become “" .. word .. "”?", "", "Save", "Cancel")
+          if button ~= "Save" then
+            finish(saved, "Nothing taught")
+            return
+          end
+          typo = answer
+        end
+        local failure = M.teach(typo, word)
+        M.lastFix = nil
+        finish(saved, failure and ("Teach failed: " .. failure) or ("Taught " .. typo .. " → " .. word))
+      end)
+      if not ok then
+        log.e(tostring(err))
+        finish(saved, "Teach failed: " .. tostring(err))
+      end
+    end
+    local text = selectedTextViaAX(focusedElement())
+    if text then withWord(text) else selectedTextViaCopy(withWord) end
+  end)
+end
+
 -- An error before fix hands off to its timer would otherwise leave busy set.
 function M.press(mode)
-  local ok, err = pcall(fix, mode)
+  local ok, err = pcall(mode == "teach" and teachAtCursor or fix, mode)
   if not ok then
     busy = false
-    hs.alert.show("Typo fix failed: " .. tostring(err))
+    notifyError(tostring(err))
   end
 end
 
@@ -207,14 +331,16 @@ local function updateForApp(bundleID)
   end
 end
 
--- opts.harper and opts.dictionary: paths to use instead of the Nix profile's
--- harper-cli and the linked word list.
+-- opts.harper, opts.dictionary and opts.replacements: paths to use instead of
+-- the found harper-cli and the files in ~/.config/harper.
 function M.start(opts)
   M.harper = opts and opts.harper
   M.dictionary = opts and opts.dictionary
+  M.replacementsPath = opts and opts.replacements
   hotkeys = {
     hs.hotkey.new({ "ctrl" }, "f", function() M.press("word") end),
     hs.hotkey.new({ "ctrl", "shift" }, "f", function() M.press("line") end),
+    hs.hotkey.new({ "ctrl", "alt" }, "f", function() M.press("teach") end),
   }
   M.watcher = hs.application.watcher.new(function(_, event, app)
     if event == hs.application.watcher.activated and app then
