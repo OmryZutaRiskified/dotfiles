@@ -118,7 +118,9 @@ action from step 3 on sits inside the outer **Repeat**.
    shortcut**. (`Answer` alone offers only "has any value"; the Text gives
    the If a text to compare.)
 9. Run it once by tapping and choose Always Allow for slack.com. Then try
-   "Hey Siri, First Mate", parked.
+   "Hey Siri, First Mate", parked. If the log shows `ignored an event` and no
+   `voice heard`, the running bridge predates the voice line: restart it (see
+   Updating).
 
 To end, say "bye": the bridge answers "Goodbye." to bye or goodbye in any case
 or punctuation, and the shortcut stops on that answer. For `next` and a
