@@ -125,6 +125,18 @@ in
     };
   };
 
+  # Pause playing media while Handy dictates, resume after (Handy has no such setting).
+  launchd.agents.handy-pause-media = {
+    enable = true;
+    config = {
+      ProgramArguments = [ "/bin/bash" "${dotfiles}/home/bin/handy-pause-media.sh" ];
+      RunAtLoad = true;
+      KeepAlive = true;
+      ThrottleInterval = 30;
+      ProcessType = "Background";
+    };
+  };
+
   # Slack bridge: lets the captain talk to their Infinitary first mate from Slack
   # direct messages, words only. Needs Node 24+ (mise) and the setup in
   # home/slack-bridge/README.md; without its config file it exits and launchd

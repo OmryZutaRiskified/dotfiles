@@ -70,6 +70,7 @@
     onActivation.extraFlags = [ "--force" ];
     brews = [
       "herdr"
+      "media-control"  # pause/resume media (home/bin/handy-pause-media.sh); not in nixpkgs
     ];
     # Claude Code is installed natively (~/.local/bin), not via cask.
     # IT-managed apps (Falcon, Okta Verify, Twingate, Slack, Chrome, Zoom, ...) are deliberately not listed.
