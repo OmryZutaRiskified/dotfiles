@@ -108,9 +108,10 @@ local function selectedTextViaCopy(callback)
 end
 
 -- Checks text with harper-cli and calls done(err, fixed, changes) once.
+-- taught: pairs to apply first; the saved ones when nil.
 -- harper-cli exits 1 both when it finds lints and when it fails, so a run
 -- counts as good only when it printed its JSON array.
-local function runHarper(text, mode, done)
+local function runHarper(text, mode, done, taught)
   local harper = harperPath()
   if not harper then
     done("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
@@ -130,7 +131,7 @@ local function runHarper(text, mode, done)
       done("harper-cli gave no result")
       return
     end
-    local okFix, fixed, changes = pcall(core.fix, text, output, mode, replacements())
+    local okFix, fixed, changes = pcall(core.fix, text, output, mode, taught or replacements())
     if not okFix then done(tostring(fixed)) return end
     done(nil, fixed, changes)
   end, args)
@@ -148,14 +149,26 @@ local function runHarper(text, mode, done)
   task:closeInput()
 end
 
--- Runs the same check as the keys on text, with no keystrokes or clipboard,
--- and keeps the result in M.lastCheck for tests/typo-fix-hammerspoon.test.sh.
-function M.check(text, mode)
-  M.lastCheck = { done = false }
-  runHarper(text, mode, function(err, fixed, changes)
-    if err then log.e(err) end
-    M.lastCheck = { done = true, err = err, fixed = fixed, changes = changes and #changes }
-  end)
+local SELF_CHECK_TEXT = "segment for test emrchant?"
+local SELF_CHECK_FIXED = "segment for test merchant?"
+
+-- Runs on load: a known typo through the keys' own harper check, without
+-- taught pairs (one could rewrite "emrchant"), so a missing or broken
+-- harper-cli shows an alert at login rather than failing on the first press.
+-- The result stays in M.selfCheckResult: "ok" or the problem.
+function M.selfCheck()
+  M.selfCheckResult = nil
+  runHarper(SELF_CHECK_TEXT, "word", function(err, fixed)
+    local problem = err
+    if not problem and fixed ~= SELF_CHECK_FIXED then
+      problem = "harper-cli left the test line as \"" .. tostring(fixed) .. "\""
+    end
+    M.selfCheckResult = problem or "ok"
+    if problem then
+      log.e("self-check: " .. problem)
+      hs.alert.show("Typo fix is not working: " .. problem, 10)
+    end
+  end, {})
 end
 
 -- Saves "typo -> word" so the next press fixes typo as word. Returns an error
@@ -274,9 +287,10 @@ local function fix(mode)
   end))
 end
 
--- Ctrl+Option+F: the word just before the cursor is the right word. Its typo
--- is the one the last Ctrl+F replaced, if that was in the last two minutes
--- (the person undid or retyped that fix); otherwise a prompt asks for it.
+-- Ctrl+Option+F: the word just before the cursor is the right word. A prompt
+-- asks for its typo, filled in with the one the last Ctrl+F replaced if that
+-- was in the last two minutes, so Enter confirms it. It always asks, because
+-- a wrong pair would be applied ahead of Harper everywhere.
 local function teachAtCursor()
   if busy then return end
   if not hs.accessibilityState(true) then
@@ -296,17 +310,15 @@ local function teachAtCursor()
           return
         end
         local last = M.lastFix
-        local typo
+        local suggested = ""
         if last and hs.timer.secondsSinceEpoch() - last.at < 120 and last.to ~= word then
-          typo = last.from
-        else
-          local button, answer = hs.dialog.textPrompt("Teach a typo",
-            "Which typo should become “" .. word .. "”?", "", "Save", "Cancel")
-          if button ~= "Save" then
-            finish(saved, "Nothing taught")
-            return
-          end
-          typo = answer
+          suggested = last.from
+        end
+        local button, typo = hs.dialog.textPrompt("Teach a typo",
+          "Which typo should become “" .. word .. "”?", suggested, "Save", "Cancel")
+        if button ~= "Save" then
+          finish(saved, "Nothing taught")
+          return
         end
         local failure = M.teach(typo, word)
         M.lastFix = nil
@@ -358,6 +370,7 @@ function M.start(opts)
   M.watcher:start()
   local front = hs.application.frontmostApplication()
   updateForApp(front and front:bundleID())
+  M.selfCheck()
 end
 
 return M

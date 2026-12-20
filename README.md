@@ -153,7 +153,7 @@ You only run `./rebuild.sh` when you change something that isn't just a symlinke
 
 - Ctrl+F fixes the word at or just before the cursor.
 - Ctrl+Shift+F fixes every typo and grammar slip on the current line.
-- Ctrl+Option+F teaches a fix: put the cursor right after the right word and press it. If Ctrl+F just replaced a typo there (and you undid or retyped its fix), that typo is paired with your word; otherwise a prompt asks which typo it fixes.
+- Ctrl+Option+F teaches a fix: put the cursor right after the right word and press it. A prompt asks which typo it fixes; if Ctrl+F replaced a typo in the last two minutes, that typo is filled in and Enter saves the pair.
 
 The fix keys select the text, check it offline with `harper-cli`, paste the fix in place (Cmd+Z undoes it) and put your clipboard back.
 Taught pairs live in `home/.config/harper/replacements.txt`, one `typo -> word` per line, and win over Harper's own suggestions.
@@ -182,7 +182,7 @@ Harper is found in the Nix profile or in Homebrew, so nothing in the files names
 ### Checks
 
 - `tests/typo-fix.test.sh` checks the text logic against real Harper output.
-- `tests/typo-fix-hammerspoon.test.sh` checks the running Hammerspoon: the last config load logged no error, the keys' Harper check gives the right fixes, and a taught pair is saved and applied. It presses no keys and opens no windows. Choose Reload Config first to check a fresh load.
+- Each time Hammerspoon loads the config, it runs a known typo through the keys' own Harper check. If the module fails to load, `harper-cli` is missing or the fix comes out wrong, an alert says what is wrong. When the keys work, nothing shows.
 
 ## Optional Pi configuration
 
