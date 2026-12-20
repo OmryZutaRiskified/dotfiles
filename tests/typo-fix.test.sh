@@ -45,7 +45,8 @@ check word "segment for test merchant" "segment for test merchant" \
   "Ctrl+F changes nothing when the word at the cursor is spelled right"
 check line "Their is a adress for test emrchant" "There is an address for test merchant" \
   "Ctrl+Shift+F fixes every typo and grammar slip on the line"
-check line "segment for test emrchant" "segment for test merchant" \
+# Harper flags lowercase sentence starts only in multi-sentence lines like this one.
+check line "the job is done. next we fix the emrchant" "the job is done. next we fix the merchant" \
   "Ctrl+Shift+F leaves a lowercase chat line lowercase"
 check line "run kubectl and argocd and k9s on databricks" "run kubectl and argocd and k9s on databricks" \
   "work words in the dotfiles word list are left alone"
