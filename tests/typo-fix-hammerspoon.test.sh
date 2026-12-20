@@ -45,13 +45,16 @@ errors_since() {
     return table.concat(found, ' | ')"
 }
 
-[ "$(hsc 'return tostring(package.loaded.typo_fix ~= nil)')" = "true" ] \
-  || fail "Hammerspoon has not loaded the typo_fix module (home/.hammerspoon/init.lua)"
+# Errors first: a raised load error, such as a missing typo_fix_core.lua, also
+# leaves typo_fix unloaded, and the error line names the cause.
 START=$(hsc 'local c = hs.console.getConsole(); local i = 1; for p in c:gmatch("()%-%- Loading [^\n]*init%.lua") do i = p end; return i')
 
 found=$(errors_since "$START")
 [ -z "$found" ] || fail "the config logged errors on load: $found"
 pass "Hammerspoon loads the typo-fix config with no errors"
+
+[ "$(hsc 'return tostring(package.loaded.typo_fix ~= nil)')" = "true" ] \
+  || fail "Hammerspoon has not loaded the typo_fix module (home/.hammerspoon/init.lua)"
 
 # check <word|line> <text> <expected>: the key's harper check, inside Hammerspoon.
 check() {

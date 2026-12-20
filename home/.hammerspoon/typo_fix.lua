@@ -116,6 +116,14 @@ local function runHarper(text, mode, done)
     done("harper-cli not found; install it with the dotfiles rebuild or brew install harper")
     return
   end
+  -- The word list is optional (README, teammate install). Without it
+  -- harper-cli uses its own default user dictionary.
+  local args = { "lint", "--format", "json", "--quiet" }
+  local dictionary = M.dictionary or DICTIONARY
+  if hs.fs.attributes(dictionary) then
+    table.insert(args, "-u")
+    table.insert(args, dictionary)
+  end
   local task = hs.task.new(harper, function(_, stdout)
     local ok, output = pcall(hs.json.decode, stdout or "")
     if not ok or type(output) ~= "table" then
@@ -125,7 +133,7 @@ local function runHarper(text, mode, done)
     local okFix, fixed, changes = pcall(core.fix, text, output, mode, replacements())
     if not okFix then done(tostring(fixed)) return end
     done(nil, fixed, changes)
-  end, { "lint", "--format", "json", "--quiet", "-u", M.dictionary or DICTIONARY })
+  end, args)
   if not task then
     done("could not start harper-cli")
     return
