@@ -88,6 +88,7 @@
       "whatsapp"  # official native client (self-updates)
       "cursor-cli"  # Cursor agent CLI (`cursor-agent`)
       "google-drive"  # Drive for desktop: the daily mac-backup zip lands in My Drive/Mac backup
+      "folx"      # download manager with torrent client (free; Pro is an in-app upgrade, not bought)
       "hammerspoon"  # global keys from home/.hammerspoon (Ctrl+F typo fix); not in nixpkgs. Needs Accessibility once.
       # OrbStack is installed manually from orbstack.dev (self-updates; the cask fails on this machine).
     ];
