@@ -27,6 +27,13 @@
       "/Applications/Slack.app"
       "/Applications/zoom.us.app"
     ];
+    # Join the iPhone hotspot by itself when no known Wi-Fi is in range (System Settings > Wi-Fi >
+    # Ask to join hotspots). 0 = Never, 1 = Ask to join, 2 = Automatic, the order of that menu.
+    # Needs the iPhone on the same Apple Account with Bluetooth and Wi-Fi on. The plist is root-owned
+    # and Apple offers no public API for it: CoreWLAN's setter does nothing for an unentitled caller.
+    CustomSystemPreferences."/Library/Preferences/SystemConfiguration/com.apple.airport.preferences" = {
+      AutoHotspotMode = 2;
+    };
     finder.FXPreferredViewStyle = "Nlsv";  # list view by default
     finder.CreateDesktop = false;          # clean desktop
     trackpad.Clicking = true;              # tap to click
