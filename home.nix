@@ -21,6 +21,7 @@ in
     # from unstable, since 2.3.0 in the stable release splits "adress" into "a dress"
     inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.harper
     (callPackage ./packages/groundcover.nix { })  # groundcover CLI (not in nixpkgs or Homebrew)
+    (callPackage ./packages/blender.nix { })  # Blender 3D, official macOS build (nixpkgs would compile it)
     # cloud / infra
     gh
     awscli2
