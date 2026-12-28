@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import {
-  Bridge, SHORT_PREFIX, acceptsEvent, axiOf, blocksOf, cardText, isVoiceEvent, plain, redact, sentencesOf, socketLoop, speakable,
+  Bridge, SHORT_PREFIX, acceptsEvent, axiOf, blocksOf, cardText, gistOf, isVoiceEvent, plain, redact, sentencesOf, socketLoop, speakable,
   spokenOf, type Axi, type Web,
 } from "../home/slack-bridge/bridge.ts";
 
@@ -88,6 +88,10 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
 type Card = { id: string; kind: string; title: string; from: string };
 type Said = { text: string; words?: string; eligibility?: string; withdrawn?: true };
 
+/** A card's HTML as `card show` prints it: tags gone, but folded parts and HTML held as text come out as words. */
+const flattened = (html: string) =>
+  html.replace(/<[^>]+>/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&").trim();
+
 /**
  * A stand-in first mate and card board. Answer shapes follow the app's command:
  * `say` prints `{ sent, to }`, `api <request>` prints `{ channel, value }`, and
@@ -102,7 +106,10 @@ function firstMate(answer: (words: string) => string | null = () => "On it.") {
     rounds: [] as { id: string; at: number; kind: string; you: string; reply: Said | null; through?: string; takenBack?: true }[],
     cards: [] as Card[],
     actions: {} as Record<string, { id: string; label: string; recommended?: boolean }[]>,
+    /** Each card's HTML, as the app keeps it. */
     bodies: {} as Record<string, string>,
+    /** Cards drawn inside an automation's card: listed like any other, their HTML only among the places' rows. */
+    inside: [] as string[],
     threads: {} as Record<string, { who: string; text: string }[]>,
     unreachable: false,
     reply(words: string, text: string) {
@@ -122,11 +129,15 @@ function firstMate(answer: (words: string) => string | null = () => "On it.") {
         mate.rounds.unshift({ id: `ask-${mate.rounds.length + 1}`, at: Date.now(), kind: "message", you: words, reply: text === null ? null : { text }, through: "command" });
         return { sent: "yes", to: "your first mate" };
       }
+      const whole = (inside: boolean) =>
+        mate.cards.filter((c) => mate.inside.includes(c.id) === inside).map((c) => ({ id: c.id, title: c.title, body: mate.bodies[c.id] ?? "" }));
+      if (a[1] === "inf:cards:list") return { channel: a[1], value: whole(false) };
+      if (a[1] === "inf:cards:places") return { channel: a[1], value: { places: [], rows: whole(true) } };
       if (a[0] === "api") return { channel: a[1], value: { rounds: mate.rounds } };
       if (a[1] === "list") return { cards: mate.cards };
       if (a[1] === "show") {
         // As the command prints a card: its words are cut at 1,000 characters unless asked for in full.
-        const body = mate.bodies[a[2] as string] ?? "";
+        const body = flattened(mate.bodies[a[2] as string] ?? "");
         const cut = a.includes("--full") || body.length <= 1000 ? body : `${body.slice(0, 1000)}... (${body.length - 1000} more characters)`;
         return { id: a[2], body: cut, actions: mate.actions[a[2] as string] ?? [] };
       }
@@ -142,7 +153,7 @@ function firstMate(answer: (words: string) => string | null = () => "On it.") {
  * then. `sooner` ends the wait when that line is already out, for a bridge that stops looking once it sent it.
  */
 async function looksAgain(mate: ReturnType<typeof firstMate>, sooner: () => boolean = () => false) {
-  const looks = () => mate.asked.filter((a) => a[0] === "api").length;
+  const looks = () => mate.asked.filter((a) => a[1] === "inf:conversation:thread").length;
   const seen = looks();
   await until(() => sooner() || looks() > seen + 2);
 }
@@ -483,20 +494,21 @@ function board(...cards: Card[]) {
   return mate;
 }
 
-// The captain's ask: one sentence is not the full picture. A card comes as one message: what it is about, the
-// card's own words whole (the command cuts them at 1,000 characters unless asked for in full), its choices with
-// the recommended one marked, then what to reply.
-test("a card is one message with all its words, posted once, edited when revised, and marked closed when it ends", async () => {
+// The captain's ask: "Never send html content in slack, only links". A card comes as one message: what it is about,
+// a short plain reason, its link, its choices with the recommended one marked, then what to reply.
+test("a card is one message with a short reason and its link, posted once, edited when revised, and marked closed when it ends", async () => {
   const mate = board(decision.list);
-  const why = "Why\nSlack messages could wait unanswered. ".repeat(30).trim();
-  mate.bodies.c1 = `The fix answers every message.\n${why}`;
+  mate.bodies.c1 =
+    '<p>The <a class="inf-mono" href="https://github.com/o/r/pull/12?a=1&amp;b=2">fix</a> answers every message.</p>\n<h3>Why</h3><p>Messages <strong>waited</strong>.</p>' +
+    "<pre data-inf-copy>words to copy</pre><figure><svg><text>a drawing</text></svg></figure>" +
+    "<details><summary>Steps</summary><details><summary>Inner</summary>one</details><p>folded words</p></details>";
   const { bridge, calls } = rig(mate.axi);
   await bridge.syncCards();
   await bridge.syncCards();
   assert.deepEqual(calls.map((c) => c.method), ["conversations.open", "chat.postMessage"]);
   assert.equal(
     calls[1].body.text,
-    `*DOTF-13*: Merge the Slack bridge fix? It is ready.\nThe fix answers every message.\n${why}\n\n1. Merge (recommended)\n2. Not yet\n\n_Reply in this thread with a number to choose or with words for the card._`,
+    "*DOTF-13*: Merge the Slack bridge fix? It is ready.\nThe fix answers every message.\nWhy\nMessages waited.\nhttps://github.com/o/r/pull/12?a=1&b=2\n\n1. Merge (recommended)\n2. Not yet\n\n_Reply in this thread with a number to choose or with words for the card._",
   );
   mate.cards = [{ ...decision.list, title: "Merge now?" }];
   await bridge.syncCards();
@@ -505,6 +517,66 @@ test("a card is one message with all its words, posted once, edited when revised
   await bridge.syncCards();
   assert.equal(calls.at(-1)?.method, "chat.update");
   assert.match(calls.at(-1)?.body.text, /closed/);
+});
+
+// The captain's report: the approval card for a new wiki page put that page's whole HTML in Slack. The HTML here is
+// the app's own for such a card, around a made-up page.
+const askedPage = (reason: string) =>
+  '<dl class="inf-grants" data-inf-ask-facts><dt>Request</dt><dd>Create wiki content<details class="inf-grants-more" data-inf-ask-whole><summary>The whole request</summary>' +
+  '<p>Create a wiki page.</p><div class="inf-call" data-inf-call="write"><div class="inf-call-line" data-inf-call-line>create_wiki_content</div>' +
+  "<pre data-inf-call-body>{\n  &quot;value&quot;: &quot;&lt;table&gt;&lt;tr&gt;&lt;td&gt;&lt;a href=\\&quot;https://wiki.test/draft\\&quot;&gt;Draft&lt;/a&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&quot;\n}</pre>" +
+  `<p class="inf-muted">Nothing runs before your click.</p></div></details></dd><dt>Crewmate\u2019s reason</dt><dd>${reason}</dd></dl>` +
+  '<dl class="inf-asks-buttons" data-inf-ask-reach><dt>Only this time</dt><dd>This one request</dd></dl><p class="inf-grants-note" data-inf-ask-still>Anything else still asks.</p>';
+
+test("an approval card reaches Slack as the asker's reason and link, never the request it holds", async () => {
+  const ask = (id: string) => ({ id: `integration-ask-${id}`, kind: "decision", title: "Allow Create wiki content on Wiki?", from: "DOTF-13" });
+  const mate = board(ask("one"), ask("two"));
+  mate.bodies["integration-ask-one"] = askedPage("Publishes the design draft you asked for.");
+  mate.bodies["integration-ask-two"] = askedPage("Publishes the draft shown at https://wiki.test/plan.");
+  mate.inside = ["integration-ask-two"];
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  await next(bridge);
+  assert.deepEqual(posts(), [
+    "*DOTF-13*: Allow Create wiki content on Wiki?\nPublishes the design draft you asked for.\n_The rest is on your Mac._\n\n_Reply in this thread with words for the card, or k for the next message (1 waiting)._",
+    "*DOTF-13*: Allow Create wiki content on Wiki?\nPublishes the draft shown at https://wiki.test/plan.\n\n_Reply in this thread with words for the card._",
+  ]);
+});
+
+// The same report, for the app's other approval cards: the first mate's own, and those listing several requests, whose
+// inputs stand open on the card.
+test("other approval cards give the reasons they hold, or their first words, but never a request's input", () => {
+  assert.equal(
+    gistOf("<p>Your first mate wants to use this action.</p><p>Create a page.</p><h3>Why, in your first mate's words</h3><blockquote>You asked for the page.</blockquote>", true),
+    "You asked for the page.\n_The rest is on your Mac._",
+  );
+  const list = (why: string) =>
+    `<p>These calls wait for you.</p><ol class="inf-asks"><li class="inf-ask"><dl class="inf-ask-input" data-inf-call-body><dt>value</dt><dd>&lt;p&gt;Draft&lt;/p&gt;</dd></dl>${why}</li></ol>`;
+  assert.equal(gistOf(list('<p class="inf-ask-why">Adds the page.</p><p class="inf-ask-why">Links it.</p>'), true), "Adds the page.\nLinks it.\n_The rest is on your Mac._");
+  assert.equal(gistOf(list(""), true), "These calls wait for you.\n_The rest is on your Mac._");
+});
+
+test("a long card is cut to a few sentences at a word, and says where the rest is", () => {
+  const gist = gistOf(`<p>${"Slack messages could wait unanswered. ".repeat(30)}</p>`);
+  assert.ok(gist.length < 450, `${gist.length} characters`);
+  assert.match(gist, /^Slack messages could wait unanswered\. .*(Slack|messages|could|wait|unanswered\.)\.\.\.\n_The rest is on your Mac\._$/);
+});
+
+// The captain's ask, for words that are not a card's body: the first mate wrote links as HTML in three card threads.
+// A <name> with no end tag is a placeholder the captain needs to see.
+test("HTML in a thread line or an answer becomes Slack's own link and plain words", async () => {
+  const mate = firstMate(() => 'It is in <a href="https://github.com/o/r/pull/7">the <b>bridge</b> fix</a>.<br><p>Run git push <branch>.</p>');
+  mate.cards = [note];
+  const { bridge, posts } = rig(mate.axi);
+  await bridge.syncCards();
+  mate.threads.n1 = [{ who: "firstmate", text: 'Send them <a href="https://github.com/o/r/pull/8">the build check</a>.' }];
+  await bridge.syncCards();
+  await next(bridge);
+  assert.match(posts().at(-1) as string, /\nSend them <https:\/\/github\.com\/o\/r\/pull\/8\|the build check>\.\n/);
+  await next(bridge, "hello");
+  await bridge.idle();
+  await next(bridge);
+  assert.equal(posts().at(-1), answered("hello", "It is in <https://github.com/o/r/pull/7|the bridge fix>. Run git push <branch>."));
 });
 
 // The captain's ask: a card of the first mate's own goes out without saying it is from the first mate.
@@ -971,7 +1043,9 @@ if (args[0] === "say") {
   rounds.unshift({ id: "ask-" + (rounds.length + 1), at: Date.now(), kind: "message", you, reply: { text: "Heard: " + you + "." }, through: "command" });
   writeFileSync(${JSON.stringify(rounds)}, JSON.stringify(rounds));
   out = { sent: "yes", to: "your first mate" };
-} else if (args[0] === "api") out = { channel: args[1], value: { rounds } };
+} else if (args[1] === "inf:cards:list") out = { channel: args[1], value: [{ id: "n1", body: "<p>The greeting reached the team channel.</p>" }] };
+else if (args[1] === "inf:cards:places") out = { channel: args[1], value: { places: [], rows: [] } };
+else if (args[0] === "api") out = { channel: args[1], value: { rounds } };
 else if (args[0] === "card" && args[1] === "list") out = { cards: [${JSON.stringify(note)}] };
 else if (args[0] === "card" && args[1] === "show") out = { id: args[2], body: "The greeting reached the team channel.", actions: [] };
 else if (args[0] === "card" && args[1] === "thread") out = { replies: [] };
@@ -1249,6 +1323,7 @@ test("spoken words carry no markdown, links, code, emoji or mentions", () => {
     speakable("*Heads up* <@U1> and <https://a.test/x|a link> now\n```\ncode\n```\n1. first step\n# Title\n:tada: snake_case ok"),
     "Heads up and now. first step. Title. snake_case ok.",
   );
+  assert.equal(speakable('Send them <a href="https://a.test/x">the <b>build</b> check</a>.'), "Send them the build check.");
   assert.deepEqual(spokenOf(""), { text: "Okay.", cut: false });
 });
 
