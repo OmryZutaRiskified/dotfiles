@@ -14,12 +14,15 @@ connects out to Slack (Socket Mode), so it needs no open port.
   sent in a burst get one answer between them, as in the app, also when you
   typed the last of them in the app itself. A paused first mate's receipt
   (`Your message is saved.`) shows at once and its answer comes when it is back.
-- **Every message is whole.** It says what it is about on its first line,
-  then carries all of it, then ends with one line saying what to reply:
+- **Every message says what it is about** on its first line and ends with one
+  line saying what to reply. None carries HTML: a link comes as a Slack link.
   - an answer names the words it answers, then gives the first mate's whole
     answer;
-  - a card gives its task key and what it needs, the card's own words, and a
-    decision's choices numbered below, the recommended one marked;
+  - a card gives its task key and what it needs, a short plain reason (at most
+    400 characters), its first web link, and a decision's choices numbered
+    below, the recommended one marked. Folded parts, preformatted blocks,
+    drawings and the request an approval card holds stay on the Mac. A card with
+    more to read and no web link says `The rest is on your Mac.`;
   - a card author's reply in its thread names the card and who wrote it.
 - **A queue of ready messages, one at a time.** Cards, a card author's
   replies and answers are rendered into messages as they appear and wait in a

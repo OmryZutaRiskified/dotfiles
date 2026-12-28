@@ -7,13 +7,14 @@
 // Three rules shape it. Every message the captain sends is answered: what the
 // socket missed (a sleeping Mac, a dropped connection) is read back from the
 // direct message's history after each reconnect and every ten minutes. The
-// captain gets one message at a time, each whole: what it is about, all of it,
-// and what to reply. Anything else waits in a queue of messages already
-// rendered, and "next" posts the top one straight from memory, with no command
-// call and no first mate in between. And a word the first mate must answer gets
-// an instant "Sent": the answer joins the queue when it lands. Words spoken by
-// voice (the phone shortcut's marked messages) are the exception: no "Sent", and
-// the answer is posted at once in their thread, only a cut one queued whole.
+// captain gets one message at a time, never HTML: an answer whole, or a card as
+// a short plain reason and a link, then what to reply. Anything else waits in a
+// queue of messages already rendered, and "next" posts the top one straight from
+// memory, with no command call and no first mate in between. And a word the
+// first mate must answer gets an instant "Sent": the answer joins the queue when
+// it lands. Words spoken by voice (the phone shortcut's marked messages) are the
+// exception: no "Sent", and the answer is posted at once in their thread, only a
+// cut one queued whole.
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -59,6 +60,55 @@ export function blocksOf(words: string): string[] {
   return out;
 }
 
+/**
+ * Words with their HTML gone: a link becomes Slack's own link, any other element leaves its text. A lone <name> is a
+ * placeholder someone typed, not HTML, and stays.
+ */
+export function noHtml(words: string): string {
+  let out = words
+    .replace(/<a\b[^>]*\bhref=["'](https?:[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, "<$1|$2>")
+    .replace(/<(?:br|hr|img)\b[^>]*>/gi, " ");
+  for (let was = ""; was !== out; ) {
+    was = out;
+    out = out.replace(/<([a-z][a-z0-9]*)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/gi, "$2");
+  }
+  return out;
+}
+
+const GIST_CHARS = 400;
+
+/**
+ * A card's HTML as a short plain reason and its first web link; with no link, a note where the rest is. Folded parts,
+ * preformatted blocks, drawings and the request an approval card holds, which can be a whole page of HTML, are left
+ * out. An approval card that gives the asker's reason gives nothing else.
+ */
+export function gistOf(html: string, approval = false): string {
+  let open = html.replace(/<dl\b[^>]*\bdata-inf-call-body\b[\s\S]*?<\/dl>/gi, " ");
+  // Innermost first: a fold's end tag must never be taken for the end of the fold around it.
+  for (let was = ""; was !== open; ) {
+    was = open;
+    open = open.replace(/<(script|style|svg|pre|figure|details)\b(?:(?!<\1\b)[\s\S])*?(?:<\/\1>|$)/gi, " ");
+  }
+  // The three places the app writes a reason: a crewmate's request, the first mate's own, and a row of several requests.
+  const reasons = [...open.matchAll(/(?:reason<\/dt><dd>|<blockquote>|class="inf-ask-why">)([\s\S]*?)<\/(?:dd|blockquote|p)>/gi)];
+  if (approval && reasons.length > 0) open = reasons.map((m) => m[1]).join("\n");
+  const link = /https?:\/\/(?:&amp;|[^\s"'<>&])+/.exec(open)?.[0].replace(/&amp;/g, "&").replace(/[.,;:!?)]+$/, "");
+  let words = open
+    .replace(/<(?:br|\/(?:p|li|h\d|tr|div|dt|dd|blockquote))\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+  words = noHtml(words).replace(/[ \t]+/g, " ").replace(/ +([.,;:!?])/g, "$1").replace(/ *\n\s*/g, "\n").trim();
+  const cut = words.length > GIST_CHARS;
+  if (cut) words = `${words.slice(0, GIST_CHARS).replace(/\s+\S*$/, "")}...`;
+  const last = link ?? (cut || open !== html ? TRUNCATED_NOTE.trim() : "");
+  return words.includes(last) ? words : `${words}\n${last}`.trim();
+}
+
 export type Choice = { id: string; label: string; recommended?: boolean };
 
 const LINE_CHARS = 160;
@@ -70,7 +120,7 @@ const confirmedOnMac = (choice: Choice) => /^allow-/.test(choice.id);
 const FIRST_MATE = "your first mate";
 
 /**
- * A card as one message: the task key and what it needs on the first line, then the card's own words, then a
+ * A card as one message: the task key and what it needs on the first line, then its short reason and link, then a
  * decision's choices as numbered short labels. The first mate's own cards name no sender: the captain asked for
  * only the words.
  */
@@ -241,7 +291,7 @@ function commandOf(words: string): string {
 
 /** Words Siri can read aloud: no markdown, links, code, emoji or mentions, each line ending as a sentence. */
 export function speakable(text: string): string {
-  const lines = text
+  const lines = noHtml(text.replace(/<\/?a\b[^>]*>/gi, ""))
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]*)`/g, "$1")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -1180,11 +1230,25 @@ export class Bridge {
     return ((await this.o.axi(["card", "list"])) as { cards?: CardRow[] }).cards ?? [];
   }
 
-  /** A card's choices and its whole words, as the app's command shows them. */
-  private async shownOf(id: string): Promise<{ choices: Choice[]; body: string }> {
-    const shown = (await this.o.axi(["card", "show", id, "--full"])) as { actions?: Choice[]; body?: string };
+  /**
+   * Each open card's HTML by its id. `card show` prints folded parts and raw requests as plain words and leaves out
+   * where links go, so what may reach Slack can only be told from the HTML.
+   */
+  private async bodies(): Promise<Map<string, string>> {
+    const read = async (channel: string, key: string) => {
+      const cards = findKey(await this.o.axi(["api", channel]), key);
+      return Array.isArray(cards) ? (cards as { id: string; body: string }[]) : [];
+    };
+    // Cards drawn inside an automation's card are missing from the first list.
+    const cards = [...(await read("inf:cards:list", "value")), ...(await read("inf:cards:places", "rows"))];
+    return new Map(cards.map((card) => [card.id, card.body]));
+  }
+
+  /** A card's choices, and its short reason and link. A card with no HTML at hand gives none: never the command's words. */
+  private async shownOf(id: string, html = ""): Promise<{ choices: Choice[]; body: string }> {
+    const shown = (await this.o.axi(["card", "show", id])) as { actions?: Choice[] };
     const choices = (shown.actions ?? []).map((a) => ({ id: a.id, label: a.label, ...(a.recommended ? { recommended: true } : {}) }));
-    return { choices, body: shown.body ?? "" };
+    return { choices, body: gistOf(html, /^(integration|write)-ask-/.test(id)) };
   }
 
   private async threadOf(id: string): Promise<{ who: string; text: string }[]> {
@@ -1197,7 +1261,7 @@ export class Bridge {
 
   private async post(channel: string, words: string, threadTs?: string) {
     // A line of the bridge's own must never read as the captain's voice, whatever a card or answer begins with.
-    words = words.replace(VOICE_MARK, "");
+    words = noHtml(words).replace(VOICE_MARK, "");
     return this.o.web("chat.postMessage", {
       channel,
       text: words.slice(0, 3000),
@@ -1209,7 +1273,7 @@ export class Bridge {
   /** Rewrites a line already in Slack, which tells the captain nothing new and so needs no reply. */
   private async edit(ts: string, words: string) {
     const channel = this.state.channel ?? (await this.openChannel());
-    words = words.replace(VOICE_MARK, "");
+    words = noHtml(words).replace(VOICE_MARK, "");
     await this.o.web("chat.update", { channel, ts, text: words.slice(0, 3000), blocks: this.blocks(words) });
   }
 
@@ -1222,12 +1286,13 @@ export class Bridge {
   private async syncNow() {
     const { state } = this;
     const rows = await this.openCards();
+    const bodies = await this.bodies();
     const open = new Set(rows.map((c) => c.id));
     for (const row of rows) {
       const known = state.cards[row.id];
       if (!known) {
         // Lines already in the card's thread are part of what the card says now; only later ones follow it to Slack.
-        const { choices, body } = await this.shownOf(row.id);
+        const { choices, body } = await this.shownOf(row.id, bodies.get(row.id));
         const threadLines = (await this.threadOf(row.id)).length;
         const ready: Line = {
           kind: choices.length > 0 ? "decision" : "update",
@@ -1243,7 +1308,7 @@ export class Bridge {
         this.save();
         continue;
       }
-      const { choices, body } = await this.shownOf(row.id);
+      const { choices, body } = await this.shownOf(row.id, bodies.get(row.id));
       const text = cardText(row, choices, body);
       if (known.hash !== text) {
         await this.edit(known.ts, `${text}\n\n${replyLine("card", choices)}`);
