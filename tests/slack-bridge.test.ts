@@ -337,6 +337,35 @@ test("the computer is held awake while a message waits for its answer, and relea
   assert.equal(held.at(-1), false);
 });
 
+// The captain's yes to staying awake on battery with the lid open. PreventUserIdleSystemSleep is the blocker macOS
+// honors on battery; PreventSystemSleep counts only while plugged in.
+test("with stayAwake on, the running program blocks idle sleep on battery too", { skip: process.platform !== "darwin", timeout: 30_000 }, async () => {
+  const home = dir();
+  writeFileSync(join(home, "config.json"), JSON.stringify({ ...who, stayAwake: true }));
+  const program = spawn(process.execPath, [join(import.meta.dirname, "../home/slack-bridge/bridge.ts")], {
+    env: {
+      ...process.env,
+      SLACK_BRIDGE_HOME: home,
+      SLACK_API_BASE: "http://127.0.0.1:9",
+      SLACK_BRIDGE_BOT_TOKEN: "xoxb-stand-in",
+      SLACK_BRIDGE_APP_TOKEN: "xapp-stand-in",
+      INFINITARY_AXI: "/usr/bin/false",
+    },
+    stdio: "ignore",
+  });
+  const blockers = () =>
+    spawnSync("/usr/bin/pmset", ["-g", "assertions"], { encoding: "utf8" }).stdout
+      .split(/\n(?= +pid )/)
+      .filter((entry) => new RegExp(`Process ID ${program.pid}\\b`).test(entry))
+      .map((entry) => /(\w+) named:/.exec(entry)?.[1]);
+  try {
+    for (let i = 0; i < 50 && !blockers().includes("PreventUserIdleSystemSleep"); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(blockers().sort(), ["PreventSystemSleep", "PreventUserIdleSystemSleep"]);
+  } finally {
+    program.kill("SIGKILL");
+  }
+});
+
 // The captain's ask: one sentence is not the full picture. An answer comes whole in one message: first the words
 // it answers, then all of it, then what to reply. Unread when the captain sends new words, it is dropped.
 test("a long answer comes whole in one message, and new words drop an answer still unread", async () => {

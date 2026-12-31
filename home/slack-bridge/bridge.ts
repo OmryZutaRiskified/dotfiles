@@ -1580,10 +1580,10 @@ export async function main() {
   const botToken = process.env.SLACK_BRIDGE_BOT_TOKEN ?? keychain("bot-token");
   const appToken = process.env.SLACK_BRIDGE_APP_TOKEN ?? keychain("app-token");
   const log = (line: string) => console.log(`${new Date().toISOString()} ${redact(line)}`);
-  // A sleeping Mac hears nothing until it next wakes. Staying awake while plugged in is the captain's to choose.
+  // A sleeping Mac hears nothing until it next wakes. Staying awake costs battery, so it is the captain's to choose.
   if (who.stayAwake) {
-    awakeBy("-s", log)(true);
-    log("staying awake while plugged in");
+    awakeBy("-is", log)(true);
+    log("staying awake, on battery too while the lid is open");
   }
   const bridge = new Bridge({
     who,
