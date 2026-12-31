@@ -51,9 +51,9 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
   const calls: { method: string; body: any; ts?: string }[] = [];
   /**
    * What Slack keeps: the direct message's history, and each thread by its first message's time. `refusals` posts
-   * fail first. `unreadable` threads fail with Slack's error for a thread it cannot find.
+   * fail first; `lost` posts are kept by Slack, but the call times out. `unreadable` threads fail with Slack's error for a thread it cannot find.
    */
-  const slack = { history: [] as object[], threads: {} as Record<string, object[]>, refusals: 0, unreadable: new Set<string>() };
+  const slack = { history: [] as object[], threads: {} as Record<string, object[]>, refusals: 0, lost: 0, unreadable: new Set<string>() };
   let n = 0;
   const web: Web = async (method, body) => {
     // As the real wrapper fails when Slack answers with an error.
@@ -66,7 +66,15 @@ function rig(axi: Axi, extra: Record<string, unknown> = {}) {
       return { ok: true, messages: slack.threads[body.ts as string] ?? [] };
     }
     const ts = `9${++n}.0`;
-    if (method === "chat.postMessage") calls.at(-1)!.ts = ts;
+    if (method === "chat.postMessage") {
+      calls.at(-1)!.ts = ts;
+      if (slack.lost > 0 && slack.lost--) {
+        // As Slack hands a text back: its three characters escaped, a bare domain made a link.
+        const text = (body.text as string).replace(/&/g, "&amp;").replace(/\b[a-z]+\.com\b/g, "<http://$&|$&>");
+        (slack.threads[body.thread_ts as string] ??= []).push({ ts, bot_id: "B1", text });
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+    }
     return { ok: true, ts, channel: { id: "D1" } };
   };
   const stateFile = (extra.stateFile as string | undefined) ?? join(dir(), "state.json");
@@ -1274,6 +1282,60 @@ test("a voice message from the bot reaches the first mate as short-answer words,
   assert.deepEqual(posts(), ["Done. See the plan and run it. first. second."]);
   assert.deepEqual(bridge.state.outbox, []);
   assert.equal(calls.some((c) => c.method === "chat.update"), false);
+});
+
+// The captain's report: "Slack bridge and calls not working well why?". Reading 26 open cards held up their words
+// and the first mate's ready answer until every card was read.
+test("words and a ready answer pass while 26 open cards are still being read", { timeout: 30_000 }, async () => {
+  const mate = board(...Array.from({ length: 26 }, (_, i) => ({ ...note, id: `n${i}` })));
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  let reading = false;
+  const { bridge, calls, shown } = rig(async (args) => {
+    if (args[1] === "show") {
+      reading = true;
+      await held;
+    }
+    return mate.axi(args);
+  });
+  const refresh = bridge.syncCards();
+  await until(() => reading);
+  const spoken = voice("what is waiting");
+  void bridge.handleEvent(spoken, "T1");
+  void bridge.handleEvent({ ...dm, ts: slackTs() }, "T1");
+  await until(() => threaded(calls).length > 0 && shown().some((line) => line.startsWith("Answer ready")));
+  assert.deepEqual([...mate.said].sort(), [`${SHORT_PREFIX} what is waiting`, "hello"]);
+  assert.deepEqual(threaded(calls), [[spoken.ts, "On it."]]);
+  assert.equal(mate.asked.filter((a) => a[1] === "show").length, 0);
+  release();
+  await refresh;
+  assert.equal(mate.asked.filter((a) => a[1] === "show").length, 26);
+});
+
+// The same report: Slack took an answer whose call timed out, and the captain got it twice.
+test("a spoken answer Slack took although the call timed out is not posted again", { timeout: 30_000 }, async () => {
+  const mate = firstMate(() => "R&D is on example.com now.");
+  const { bridge, calls, slack } = rig(mate.axi);
+  slack.lost = 1;
+  const event = voice("where is it");
+  await bridge.handleEvent(event, "T1");
+  await bridge.idle();
+  assert.deepEqual(threaded(calls), [[event.ts, "R&D is on example.com now."]]);
+  assert.deepEqual(bridge.state.inbox, []);
+});
+
+test("a spoken answer Slack did not take is posted on the next try, also when its thread cannot be read", { timeout: 30_000 }, async () => {
+  const mate = firstMate();
+  const { bridge, calls, slack } = rig(mate.axi);
+  const [first, second] = [voice("one"), voice("two")];
+  slack.refusals = 1;
+  await bridge.handleEvent(first, "T1");
+  await bridge.idle();
+  slack.refusals = 1;
+  slack.unreadable.add(second.ts);
+  await bridge.handleEvent(second, "T1");
+  await bridge.idle();
+  assert.deepEqual(threaded(calls), [[first.ts, "On it."], [second.ts, "On it."]]);
 });
 
 test("with whole answers picked, voice words go to the first mate with no prefix", async () => {
