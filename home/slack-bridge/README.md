@@ -48,9 +48,10 @@ connects out to Slack (Socket Mode), so it needs no open port.
 - **A sleeping Mac hears nothing until it next wakes.** The bridge holds the
   Mac awake only while it owes you an answer (at most half an hour a message).
   To be heard at once while you are away, add `"stayAwake": true` to
-  `config.json` and restart the agent: the Mac then stays awake while plugged
-  in (the display still sleeps and locks; a closed lid or battery power still
-  sleeps). No password is needed either way.
+  `config.json` and restart the agent: the Mac then stays awake while the lid
+  is open, plugged in or on battery, which uses more battery (the display
+  still sleeps and locks; a closed lid still sleeps). No password is needed
+  either way.
 
 ## Voice line (Siri)
 
