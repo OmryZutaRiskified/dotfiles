@@ -385,6 +385,8 @@ export type Heard = {
   why?: string;
   /** Spoken by voice: its answer is posted at once in its own thread (`thread`), never queued. */
   voice?: boolean;
+  /** Its spoken answer was handed to Slack at least once: Slack can keep a post whose call timed out. */
+  tried?: boolean;
 };
 
 /** What the voice lane remembers between messages: the decision just read out, and a choice waiting for its yes. */
@@ -583,6 +585,8 @@ export class Bridge {
   private chain: Promise<void> = Promise.resolve();
   /** The serve lane: what the captain asks for by a word runs here, never behind the slow jobs of `chain`. */
   private lane: Promise<void> = Promise.resolve();
+  /** The card reading's own lane: a pass over many open cards takes half a minute, and must hold up no words or answers. */
+  private cardLane: Promise<void> = Promise.resolve();
   /** Messages a pass-on is working on right now, so the lane and the chain never pass one on twice. */
   private busy = new Set<Heard>();
   private collecting = false;
@@ -777,6 +781,20 @@ export class Bridge {
   private async speak(thread: string, words: string) {
     const channel = this.state.channel ?? (await this.openChannel());
     await this.o.web("chat.postMessage", { channel, text: words.replace(VOICE_MARK, "").slice(0, 3000), thread_ts: thread });
+  }
+
+  /** Whether Slack already holds these spoken words in this thread. */
+  private async inThread(thread: string, words: string): Promise<boolean> {
+    const channel = this.state.channel ?? (await this.openChannel());
+    try {
+      const { messages = [] } = await this.o.web("conversations.replies", { channel, ts: thread, limit: 200 });
+      // Slack turns a bare domain into a link labelled with it, so a link is compared by its label.
+      return (messages as SlackEvent[]).some((m) => plain((m.text ?? "").replace(/<[^>|]+\|([^>]*)>/g, "$1")) === words);
+    } catch (e) {
+      // A deleted thread holds nothing; any other failure is tried again, since posting blind could repeat the answer.
+      if (/thread_not_found/.test(String((e as Error).message))) return false;
+      throw e;
+    }
   }
 
   /** "next" by voice: the top waiting line is posted whole as usual, and read aloud in the thread. */
@@ -1101,7 +1119,11 @@ export class Bridge {
             this.addAnswer(answerText(asked, words));
             this.state.waiting = true;
           }
-          await this.speak(item.thread as string, spoken.text);
+          if (!item.tried || !(await this.inThread(item.thread as string, spoken.text))) {
+            item.tried = true;
+            this.save();
+            await this.speak(item.thread as string, spoken.text);
+          }
         } else if (fresh) {
           this.addAnswer(answerText(asked, words));
         }
@@ -1279,7 +1301,10 @@ export class Bridge {
 
   /** Holds each new card and thread line for its turn, rewrites revised cards in place and marks ended ones. */
   syncCards() {
-    return this.queue(() => this.syncNow());
+    this.cardLane = this.cardLane
+      .then(() => this.syncNow())
+      .catch((e) => this.o.log(`error: ${redact(String(e.message ?? e))}`));
+    return this.cardLane;
   }
 
   /** Renders each new card into a ready line, rewrites revised cards in place and marks ended ones. */
