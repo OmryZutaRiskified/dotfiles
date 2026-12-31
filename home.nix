@@ -17,6 +17,7 @@ in
     lazygit
     neovim
     ffmpeg    # video encoding for the story-video skill
+    gemini-cli  # Google's Gemini CLI; takes a company Code Assist license or a paid API key, since personal plans moved to Antigravity CLI
     # offline spell and grammar checker (harper-cli) behind the Hammerspoon typo-fix keys;
     # from unstable, since 2.3.0 in the stable release splits "adress" into "a dress"
     inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.harper
