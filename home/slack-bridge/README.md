@@ -66,7 +66,7 @@ new listens on the Mac; it needs no new Slack permission.
   itself first go to Claude Sonnet, which sees the queue, the cards sent and
   still open, the crew's task list and the last few spoken turns. It has no
   tools and only picks one of three:
-  - it answers, when those facts hold the answer, naming what it is about;
+  - it answers, when those facts hold the answer, in one or two short sentences;
   - it reads the next waiting message aloud, as `next` does, also when
     "decision" was heard as "season" or "precision";
   - it says what it heard and passes your words to the first mate. The phone
@@ -76,30 +76,33 @@ new listens on the Mac; it needs no new Slack permission.
   Sonnet never decides, approves, merges or sends. An order goes to the first
   mate whatever Sonnet makes of it. After 6 seconds, an error or any other
   reply, your words go to the first mate with no quick line.
-- **A yes that can do nothing says so.** With no read-back waiting for it, a bare
-  `yes` presses and sends nothing: the bridge tells you that and passes it to
-  the first mate.
+- **A yes says where it went.** With no read-back waiting for it, a bare
+  `yes` goes to the first mate, which may have just asked you something, and the
+  bridge says so and that nothing is sent or pressed yet.
 - **It uses the Mac's own Claude sign-in** (`~/.local/bin/claude`, no key) and
   its allowance. When that sign-in ends, only the quick line is lost.
 
 - **Only your own bot's root messages count**, in your direct message. A bot
   message without the mark, from another bot, in another channel or inside a
   thread is ignored, and the bridge strips a leading mark from its own posts.
-- **Short answers.** Voice words go to the first mate behind "(Spoken from the
-  car: answer in two or three plain sentences, first naming what it is about.)". An answer past about 1,200
+- **Short answers.** Voice words go to the first mate behind a note asking
+  for one or two short sentences, the topic first, and never for a click or a
+  look at a screen. An answer past about 300
   characters is cut at a sentence, ends with "The rest is in Slack.", and
   waits whole in the queue (reply `k`). `🎙 next` posts it without reading it
   again, and reads the message after it.
-- **`🎙 next`** reads the top waiting line into the thread (the whole line is
-  also posted in the direct message), with "Say one for ..., two for ...".
+- **`🎙 next`** reads the top waiting line into the thread (a card's need and one
+  sentence; the whole line is also posted in the direct message), with "Say one for ..., two for ...".
   `🎙 bye` ends with no call to the first mate.
 - **Deciding by number.** After a decision was read out, a number or label
   gets "Choose one, Approve and build, on <card>? Say yes." and nothing is
   pressed. Only `🎙 yes` within 2 minutes presses it, once; anything else
-  cancels. A choice marked "confirm on your Mac" always stays on the Mac.
+  cancels. A decision voice cannot
+  finish (a secret, or an integration or write asking to go ahead) is said once
+  to wait, stays in the queue, and `next` goes on to one you can finish.
 - **Picks** in `config.json` (each on by default):
   `"voice": { "short": true, "decide": true, "quick": true }`. With
-  `"decide": false` a number answers "Decide that one on a screen." With
+  `"decide": false` a number answers "It waits for later. Say next for another one." With
   `"quick": false` spoken words go straight to the first mate. Restart the
   agent after a change.
 - Log lines: `voice heard`, `voice answered after N s`, `voice served next in N ms`,
